@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -15,6 +16,7 @@ def find_blender(override=None):
     if override or os.environ.get("BLENDER_EXECUTABLE"):
         candidates.append(Path(override or os.environ["BLENDER_EXECUTABLE"]))
     else:
+        candidates.extend((ROOT / "dist" / "runtime").glob("blender-5.2*/blender.exe"))
         located = shutil.which("blender")
         if located:
             candidates.append(Path(located))
@@ -28,9 +30,10 @@ def find_blender(override=None):
     for candidate in candidates:
         if candidate.is_file():
             result = subprocess.run([str(candidate), "--version"], capture_output=True, text=True)
-            if result.returncode == 0 and result.stdout.startswith("Blender 5.2."):
+            version = result.stdout.splitlines()[0].split()[1] if result.stdout else "0.0.0"
+            if result.returncode == 0 and version.startswith("5.2.") and tuple(map(int, version.split("."))) >= (5, 2, 2):
                 return candidate.resolve()
-    raise SystemExit("Blender 5.2.x not found. Set BLENDER_EXECUTABLE or pass --blender PATH.")
+    raise SystemExit("Blender 5.2.2+ (5.2.x) not found. Set BLENDER_EXECUTABLE or pass --blender PATH.")
 
 
 def run(args, env=None):
@@ -42,11 +45,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("build", "test"))
     parser.add_argument("--blender", help="Path to Blender 5.2 executable")
+    parser.add_argument("--live-provider", choices=("USGS", "OHIO"), help="Opt-in 5 km live provider and Blender acceptance test")
     args = parser.parse_args()
     blender = find_blender(args.blender)
-    output = ROOT / "dist" / "blendlocation-0.2.0.zip"
+    manifest = tomllib.loads((ROOT / "blender_manifest.toml").read_text(encoding="utf8"))
+    output = ROOT / "dist" / f"blendlocation-{manifest['version']}.zip"
     output.parent.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="blendlocation-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blendlocation-test-", dir=ROOT / "dist") as tmp:
         env = os.environ.copy()
         # Blender ignores user path overrides if their directories do not exist.
         for variable, folder in (("BLENDER_USER_RESOURCES", "resources"),
@@ -62,11 +67,19 @@ def main():
         run([blender, "--command", "extension", "validate", output], env)
         print(f"Built {output}")
         if args.action == "test":
+            env["BLENDLOCATION_TEST_DIR"] = tmp
             repository = Path(tmp) / "repo"
             run([blender, "--command", "extension", "repo-add", "blendlocation_test",
                  "--name", "BlendLocation Test", "--directory", repository], env)
             run([blender, "--command", "extension", "install-file", "-r", "blendlocation_test", "-e", output], env)
             run([blender, "--background", "--python-exit-code", "1", "--python", ROOT / "tests" / "blender_smoke.py"], env)
+            run([blender, "--background", Path(tmp) / "site.blend", "--python-exit-code", "1", "--python",
+                 ROOT / "tests" / "blender_smoke.py", "--", "--reopen"], env)
+            if args.live_provider:
+                env["BLENDLOCATION_LIVE_PROVIDER"] = args.live_provider
+                env["BLENDLOCATION_LIVE_DIR"] = str(ROOT / "dist" / "live-validation")
+                run([blender, "--background", "--online-mode", "--python-exit-code", "1", "--python",
+                     ROOT / "tests" / "blender_live.py"], env)
 
 
 if __name__ == "__main__":

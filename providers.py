@@ -3,13 +3,13 @@ from abc import ABC, abstractmethod
 from math import ceil, cos, floor, radians
 import os
 from pathlib import Path
-import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .geo import lat_to_pixel, lon_to_pixel, pixel_to_lat, pixel_to_lon
-from .terrain import ElevationGrid
+from .terrain import ElevationGrid, clip_grid
 from .terrarium import decode_terrarium
+from .map_imagery import _write_atomic
 
 TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 MAX_PIXELS = 512 * 512
@@ -35,23 +35,24 @@ class DEMProvider(ABC):
 class MapzenTerrariumProvider(DEMProvider):
     id = "mapzen_terrarium"
 
-    def __init__(self, cache_dir=None):
+    def __init__(self, cache_dir=None, sampling_m=25):
         self.cache_dir = Path(cache_dir) if cache_dir else default_cache_dir()
+        self.sampling_m = sampling_m
 
     @staticmethod
     def _extent(area, zoom):
         west, south, east, north = area.bounds
-        x0 = ceil(lon_to_pixel(west, zoom) - 0.5)
-        x1 = floor(lon_to_pixel(east, zoom) - 0.5)
-        y0 = ceil(lat_to_pixel(north, zoom) - 0.5)
-        y1 = floor(lat_to_pixel(south, zoom) - 0.5)
+        x0 = max(0, floor(lon_to_pixel(west, zoom) - 0.5))
+        x1 = min(256 * 2 ** zoom - 1, ceil(lon_to_pixel(east, zoom) - 0.5))
+        y0 = max(0, floor(lat_to_pixel(north, zoom) - 0.5))
+        y1 = min(256 * 2 ** zoom - 1, ceil(lat_to_pixel(south, zoom) - 0.5))
         return x0, x1, y0, y1
 
     def _choose_zoom(self, area):
         # Choose source pixels around 25 m apart, then coarsen for large sites.
         for zoom in range(0, 15):
             meters_per_pixel = 2 * 3.141592653589793 * 6378137 * cos(radians(area.latitude)) / (256 * 2 ** zoom)
-            if meters_per_pixel <= 25:
+            if meters_per_pixel <= self.sampling_m:
                 break
         for candidate in range(zoom, -1, -1):
             x0, x1, y0, y1 = self._extent(area, candidate)
@@ -65,6 +66,8 @@ class MapzenTerrariumProvider(DEMProvider):
         path = self.cache_dir / str(zoom) / str(x) / f"{y}.png"
         if path.exists():
             try:
+                if path.stat().st_size > 2_000_000:
+                    raise ValueError("Cached terrain tile exceeds 2 MB")
                 samples = decode_terrarium(path.read_bytes())
                 if len(samples) != 256 or any(len(row) != 256 for row in samples):
                     raise ValueError("Invalid cached tile dimensions")
@@ -81,11 +84,7 @@ class MapzenTerrariumProvider(DEMProvider):
             samples = decode_terrarium(data)
             if len(samples) != 256 or any(len(row) != 256 for row in samples):
                 raise ValueError("Expected a 256 × 256 Terrarium tile")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
-                temp.write(data)
-                temporary = Path(temp.name)
-            temporary.replace(path)
+            _write_atomic(path, data)
             return samples
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(f"Could not download terrain tile {zoom}/{x}/{y}: {exc}") from exc
@@ -102,10 +101,10 @@ class MapzenTerrariumProvider(DEMProvider):
             progress(index, len(tiles))
         elevations = [[decoded[x // 256, y // 256][y % 256][x % 256]
                        for x in range(x0, x1 + 1)] for y in range(y0, y1 + 1)]
-        return ElevationGrid(
+        return clip_grid(ElevationGrid(
             [pixel_to_lon(x + 0.5, zoom) for x in range(x0, x1 + 1)],
             [pixel_to_lat(y + 0.5, zoom) for y in range(y0, y1 + 1)],
-            elevations, self.id, zoom)
+            elevations, self.id, zoom), area)
 
 
 class FixtureProvider(DEMProvider):

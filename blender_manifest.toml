@@ -1,17 +1,17 @@
 schema_version = "1.0.0"
 id = "blendlocation"
-version = "0.2.0"
+version = "0.3.0"
 name = "BlendLocation"
-tagline = "Import real elevation terrain into a local Blender site"
+tagline = "Create geographic sites with aerial terrain and measurements"
 maintainer = "Coasterpete"
 type = "add-on"
 website = "https://github.com/Coasterpete/BlendLocation"
-blender_version_min = "5.2.0"
+blender_version_min = "5.2.2"
 license = ["SPDX:GPL-3.0-only"]
 
 [permissions]
-network = "Download elevation and map preview imagery"
-files = "Cache elevation and map preview imagery"
+network = "Download elevation, aerial site imagery and map previews"
+files = "Read local georeferenced imagery and cache geographic data"
 
 [build]
-paths = ["__init__.py", "geo.py", "terrarium.py", "providers.py", "terrain.py", "operators.py", "ui.py", "picker.py", "map_math.py", "map_imagery.py", "geocoding.py", "fixtures/hill.png"]
+paths = ["__init__.py", "geo.py", "terrarium.py", "providers.py", "terrain.py", "operators.py", "ui.py", "picker.py", "map_math.py", "map_imagery.py", "geocoding.py", "imagery.py", "acquisition.py", "sites.py", "site_tools.py", "fixtures/hill.png", "LICENSE", "README.md", "docs/IMPLEMENTATION_0.3.0.md", "docs/MANUAL_TESTING.md"]

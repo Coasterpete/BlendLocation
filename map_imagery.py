@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-USER_AGENT = "BlendLocation/0.2 (+https://github.com/Coasterpete/BlendLocation)"
+USER_AGENT = "BlendLocation/0.3.0 (+https://github.com/Coasterpete/BlendLocation)"
 OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 NAIP_URL = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer"
 MAX_BYTES = 4_000_000
@@ -25,10 +25,15 @@ def cache_root():
 
 def _write_atomic(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
-        temp.write(data)
-        temporary = Path(temp.name)
-    temporary.replace(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
+            temporary = Path(temp.name)
+            temp.write(data)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _expiry(headers):

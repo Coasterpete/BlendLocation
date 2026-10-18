@@ -350,7 +350,7 @@ class BLENDLOCATION_OT_picker_action(bpy.types.Operator):
     bl_label = "Picker action"
     action: EnumProperty(items=[("CENTER", "Center map on coordinates", ""),
                                 ("CONFIRM", "Confirm selection", ""),
-                                ("IMPORT", "Confirm and import terrain", ""),
+                                ("IMPORT", "Confirm and create geographic site", ""),
                                 ("CANCEL", "Cancel", "")])
 
     def execute(self, context):

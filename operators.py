@@ -1,105 +1,499 @@
-"""Blender operator: acquire DEM data and build a local terrain site."""
-import bpy
-from bpy.props import EnumProperty, FloatProperty, PointerProperty
-from datetime import datetime, timezone
+"""Integrated acquisition, site management and terrain analysis operators."""
+import json
+from pathlib import Path
+import queue
+import threading
+from urllib.parse import urlencode
 
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+from .acquisition import acquire
 from .geo import Area
-from .providers import PROVIDERS
-from .terrain import mesh_data
+from .imagery import Cancelled, SITE_PROVIDERS, check_cancel
+from .map_imagery import cache_root
+from . import sites
+from .site_tools import FEET_PER_METER, contour_segments, distance_measurements, polygon_measurements
+
+ACTIVE_JOB = None
+
+
+def site_poll(self, collection):
+    return bool(collection.get("blendlocation_schema"))
 
 
 class BlendLocationSettings(bpy.types.PropertyGroup):
-    latitude: FloatProperty(name="Latitude", default=40.7128, min=-85.0511, max=85.0511,
-                            precision=6, description="Site center latitude in WGS84 degrees")
-    longitude: FloatProperty(name="Longitude", default=-74.0060, min=-180, max=180,
-                             precision=6, description="Site center longitude in WGS84 degrees")
-    width: FloatProperty(name="Width", default=1.0, min=0.05, max=100000,
-                         description="East–west site dimension")
-    height: FloatProperty(name="Height", default=1.0, min=0.05, max=100000,
-                          description="North–south site dimension")
+    latitude: FloatProperty(name="Latitude", default=40.7128, min=-85.0511, max=85.0511, precision=6)
+    longitude: FloatProperty(name="Longitude", default=-74.0060, min=-180, max=180, precision=6)
+    width: FloatProperty(name="Width", default=1.0, min=0.05, max=100000)
+    height: FloatProperty(name="Height", default=1.0, min=0.05, max=100000)
     unit: EnumProperty(name="Units", items=[("KM", "Kilometers", ""), ("M", "Meters", "")], default="KM")
     provider: EnumProperty(name="Elevation", items=[
         ("MAPZEN", "Mapzen Terrain Tiles", "Public Terrarium tiles from AWS"),
-        ("FIXTURE", "Offline fixture", "Small synthetic terrain for tests")], default="MAPZEN")
+        ("FIXTURE", "Offline fixture", "Synthetic terrain for offline validation")], default="MAPZEN")
+    sampling_m: EnumProperty(name="Terrain sampling", items=[("10", "Fine · ~10 m", "Source and tile limits apply"),
+        ("25", "Standard · ~25 m", "Source accuracy varies"), ("90", "Coarse · ~90 m", "Lower mesh density")], default="25")
+    imagery_provider: EnumProperty(name="Site imagery", items=[
+        ("NONE", "DEM only", "Terrain without imagery, anywhere DEM is available"),
+        ("USGS", "USGS NAIP Plus", "USGS / USDA imagery; US coverage varies"),
+        ("OHIO", "Ohio OSIP", "Public State of Ohio orthophotography"),
+        ("LOCAL", "Local georeferenced PNG", "North-up PNG and world file"),
+        ("FIXTURE", "Offline quadrants", "Synthetic alignment test")], default="USGS")
+    imagery_quality: EnumProperty(name="Texture quality", items=[
+        ("DRAFT", "Draft · 4 m/px", ""), ("STANDARD", "Standard · 2 m/px", ""),
+        ("HIGH", "High · 1 m/px", ""), ("VERY_HIGH", "Very high · 0.5 m/px", "Source and resource limits apply")], default="STANDARD")
+    max_megapixels: IntProperty(name="Texture limit (MP)", default=16, min=1, max=32)
+    max_requests: IntProperty(name="Imagery tile limit", default=64, min=1, max=64)
+    pack_imagery: BoolProperty(name="Pack imagery into .blend", default=True)
+    refresh_imagery: BoolProperty(name="Bypass imagery cache", default=False)
+    cache_dir: StringProperty(name="Data cache", subtype="DIR_PATH", default=str(cache_root().parent))
+    local_image: StringProperty(name="Georeferenced PNG", subtype="FILE_PATH")
+    local_crs: EnumProperty(name="World file CRS", items=[("EPSG:4326", "WGS84 degrees", "EPSG:4326"),
+        ("EPSG:3857", "Web Mercator meters", "EPSG:3857")], default="EPSG:4326")
+    active_site: PointerProperty(name="Active site", type=bpy.types.Collection, poll=site_poll)
+    site_name: StringProperty(name="Site name")
+    status: StringProperty(name="Status", default="Ready")
+    coverage_status: StringProperty(name="Coverage", default="Coverage not checked")
+    progress: FloatProperty(name="Progress", default=0, min=0, max=1, subtype="FACTOR", options={"SKIP_SAVE"})
+    boundary_coordinates: StringProperty(name="Boundary points", description="Optional JSON pairs; blank uses site footprint")
+    boundary_space: EnumProperty(name="Boundary coordinates", items=[("LOCAL", "Local meters", "X east / Y north"),
+        ("GEO", "Latitude / longitude", "WGS84 decimal degrees")], default="LOCAL")
+    measurement_units: EnumProperty(name="Display units", items=[("M", "Meters", ""), ("FT", "Feet", "")], default="M")
+    point_space: EnumProperty(name="Point coordinates", items=[("LOCAL", "Local meters", ""), ("GEO", "Latitude / longitude", "")], default="LOCAL")
+    point_a_x: FloatProperty(name="A east / latitude", precision=6)
+    point_a_y: FloatProperty(name="A north / longitude", precision=6)
+    point_b_x: FloatProperty(name="B east / latitude", default=100, precision=6)
+    point_b_y: FloatProperty(name="B north / longitude", precision=6)
+    contour_interval: FloatProperty(name="Contour interval (m)", default=5, min=.1, max=1000)
+    reference_offset: FloatProperty(name="Reference lift (m)", default=.2, min=0, max=10)
+
+
+def settings_area(settings):
+    scale = 1000 if settings.unit == "KM" else 1
+    area = Area(settings.latitude, settings.longitude, settings.width * scale, settings.height * scale)
+    area.validate()
+    return area
+
+
+def options_from_settings(settings):
+    if not settings.cache_dir.strip():
+        raise ValueError("Choose a cache directory before acquiring geographic data")
+    return {"provider": settings.provider, "sampling_m": float(settings.sampling_m),
+            "imagery_provider": settings.imagery_provider, "imagery_quality": settings.imagery_quality,
+            "max_megapixels": settings.max_megapixels, "max_requests": settings.max_requests,
+            "refresh_imagery": settings.refresh_imagery, "pack_imagery": settings.pack_imagery,
+            "local_image": bpy.path.abspath(settings.local_image), "local_crs": settings.local_crs,
+            "cache_dir": bpy.path.abspath(settings.cache_dir), "site_name": settings.site_name}
+
+
+def _worker(results, area, options, mode, stop):
+    try:
+        if mode == "COVERAGE":
+            provider = SITE_PROVIDERS[options["imagery_provider"]](Path(options["cache_dir"]) / "site_imagery" / options["imagery_provider"].lower())
+            query = urlencode({"where": provider.where, "geometry": ",".join(map(str, area.bounds)), "inSR": 4326,
+                "geometryType": "esriGeometryEnvelope", "spatialRel": "esriSpatialRelIntersects", "returnCountOnly": "true", "f": "json"})
+            count = provider._json(f"{provider.endpoint}/query?{query}", stop).get("count")
+            if not isinstance(count, int):
+                raise ValueError("Service returned invalid coverage information")
+            result = (f"{count} catalog footprint(s) intersect; pixel coverage checked on import" if count
+                      else "No catalog coverage; choose DEM only or local imagery")
+        else:
+            result = acquire(area, options, mode, lambda fraction, message: results.put(("progress", (fraction, message))), stop)
+        check_cancel(stop)
+        results.put(("done", result))
+    except Exception as exc:
+        results.put(("cancelled" if isinstance(exc, Cancelled) else "error", str(exc)))
 
 
 class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
     bl_idname = "blendlocation.import_terrain"
-    bl_label = "Import Terrain"
-    bl_description = "Download source DEM pixels and create a meter-based terrain mesh"
+    bl_label = "Create Geographic Site"
+    bl_description = "Acquire a complete site; Esc cancels before scene data is committed"
     bl_options = {"REGISTER", "UNDO"}
+    mode: EnumProperty(items=[("IMPORT", "Create site", ""), ("TERRAIN", "Update terrain", ""),
+                              ("IMAGERY", "Update imagery", ""), ("COVERAGE", "Check coverage", "")], default="IMPORT")
+
+    @classmethod
+    def poll(cls, context):
+        return ACTIVE_JOB is None and context.mode == "OBJECT"
+
+    def _prepare(self, context):
+        settings = context.scene.blendlocation
+        self.target = sites.active_site(context) if self.mode in {"TERRAIN", "IMAGERY"} else None
+        if self.mode in {"TERRAIN", "IMAGERY"} and self.target is None:
+            raise ValueError("Select an existing BlendLocation site")
+        self.area = sites.area_for_site(self.target) if self.target else settings_area(settings)
+        self.area.validate()
+        if abs(context.scene.unit_settings.scale_length - 1) > 1e-6:
+            raise ValueError("BlendLocation uses 1 Blender unit = 1 meter; set Scene Units > Unit Scale to 1")
+        if self.target:
+            sites.terrain_for_site(self.target)
+        self.acquisition_options = options_from_settings(settings)
+        network = ((self.mode in {"IMPORT", "TERRAIN"} and settings.provider == "MAPZEN") or
+                   (self.mode in {"IMPORT", "IMAGERY", "COVERAGE"} and settings.imagery_provider in {"USGS", "OHIO"}))
+        if self.mode == "COVERAGE" and settings.imagery_provider not in {"USGS", "OHIO"}:
+            raise ValueError("Coverage checks apply to USGS and Ohio imagery")
+        if network and not bpy.app.online_access:
+            raise ValueError("Blender online access is disabled; enable it or use offline sources")
+        self.stop, self.results, self.scene = threading.Event(), queue.Queue(), context.scene
+        settings.progress, settings.status = 0, "Starting acquisition…"
+
+    def _commit(self, context, result):
+        if self.mode == "COVERAGE":
+            self.scene.blendlocation.coverage_status = result
+            return result
+        if context.scene != self.scene:
+            raise ValueError("Scene changed during import; retry in the intended scene")
+        grid, asset = result
+        if self.mode == "IMPORT":
+            self.target = sites.create_site(context, self.area, grid, asset, self.acquisition_options["pack_imagery"], self.acquisition_options["site_name"])
+        else:
+            if self.target not in sites.all_sites(context.scene):
+                raise ValueError("Target site was removed during acquisition")
+            if self.mode == "TERRAIN":
+                sites.replace_terrain(self.target, grid)
+            else:
+                sites.replace_imagery(self.target, asset, self.acquisition_options["pack_imagery"])
+        if asset:
+            self.scene.blendlocation.coverage_status = f"Imagery covers {asset.metadata.get('coverage_fraction', 1):.1%} of pixels"
+        return f"{self.mode.title()} complete · {self.target.name}"
 
     def execute(self, context):
-        settings = context.scene.blendlocation
-        scale = 1000 if settings.unit == "KM" else 1
-        area = Area(settings.latitude, settings.longitude, settings.width * scale, settings.height * scale)
         try:
-            area.validate()
-            if settings.provider == "MAPZEN" and not bpy.app.online_access:
-                raise ValueError("Blender online access is disabled; enable it or use the offline fixture")
-            provider = PROVIDERS[settings.provider]()
-            wm = context.window_manager
-            started = False
-
-            def progress(done, total):
-                nonlocal started
-                if not started:
-                    wm.progress_begin(0, max(total, 1))
-                    started = True
-                wm.progress_update(done)
-                context.workspace.status_text_set(f"BlendLocation: terrain tiles {done}/{total}")
-
-            try:
-                grid = provider.fetch(area, progress)
-                vertices, faces = mesh_data(grid, area)
-            finally:
-                if started:
-                    wm.progress_end()
-                context.workspace.status_text_set(None)
-        except (ValueError, RuntimeError, OSError) as exc:
+            self._prepare(context)
+            _worker(self.results, self.area, self.acquisition_options, self.mode, self.stop)
+            return self._consume(context)
+        except Exception as exc:
+            context.scene.blendlocation.status = str(exc)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        site = bpy.data.collections.new(f"BlendLocation Site ({area.latitude:.5f}, {area.longitude:.5f})")
-        context.scene.collection.children.link(site)
-        terrain_collection = bpy.data.collections.new("Terrain")
-        site.children.link(terrain_collection)
-        mesh = bpy.data.meshes.new("Elevation terrain")
-        mesh.from_pydata(vertices, [], faces)
-        mesh.update()
-        obj = bpy.data.objects.new("DEM Terrain", mesh)
-        terrain_collection.objects.link(obj)
-        for polygon in mesh.polygons:
-            polygon.use_smooth = True
+    def invoke(self, context, event):
+        global ACTIVE_JOB
+        try:
+            self._prepare(context)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.worker = threading.Thread(target=_worker, args=(self.results, self.area, self.acquisition_options, self.mode, self.stop), daemon=True)
+        self.worker.start()
+        self.wm = context.window_manager
+        self.timer = self.wm.event_timer_add(.1, window=context.window)
+        self.wm.progress_begin(0, 100)
+        self.closed = False
+        ACTIVE_JOB = self
+        self.wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
 
-        site["blendlocation_schema"] = 1
-        site["origin_latitude_deg"] = area.latitude
-        site["origin_longitude_deg"] = area.longitude
-        site["horizontal_crs"] = "EPSG:4326 (WGS84)"
-        site["local_coordinates"] = "WGS84 tangent-plane approximation; X east, Y north, meters"
-        site["origin_elevation_m"] = 0.0
-        site["vertical_datum"] = "Source DEM datum varies; elevations kept in source meters"
-        site["width_m"] = area.width_m
-        site["height_m"] = area.height_m
-        site["dem_provider"] = grid.provider
-        site["dem_zoom"] = grid.zoom if grid.zoom is not None else -1
-        site["dem_columns"] = len(grid.longitudes)
-        site["dem_rows"] = len(grid.latitudes)
-        site["dem_attribution"] = "https://github.com/tilezen/joerd/blob/master/docs/attribution.md" if settings.provider == "MAPZEN" else "Synthetic offline fixture"
-        if settings.provider == "MAPZEN":
-            site["dem_dataset"] = "https://registry.opendata.aws/terrain-tiles/"
-            site["dem_accessed_utc"] = datetime.now(timezone.utc).isoformat()
-        obj["blendlocation_site"] = site.name
-        obj["elevations_m"] = "Unshifted source DEM values; no interpolation"
-        if context.view_layer.objects.active:
-            context.view_layer.objects.active.select_set(False)
-        obj.select_set(True)
-        context.view_layer.objects.active = obj
-        self.report({"INFO"}, f"Imported {len(vertices)} source elevation samples")
+    def _consume(self, context):
+        settings = self.scene.blendlocation
+        while not self.results.empty():
+            kind, payload = self.results.get_nowait()
+            if kind == "progress":
+                settings.progress, settings.status = payload
+                continue
+            if kind == "done" and not self.stop.is_set():
+                try:
+                    settings.status = self._commit(context, payload)
+                    settings.progress = 1
+                    self.report({"INFO"}, settings.status)
+                    return {"FINISHED"}
+                except Exception as exc:
+                    kind, payload = "error", str(exc)
+            settings.status = "Operation cancelled; scene preserved" if self.stop.is_set() or kind == "cancelled" else payload
+            self.report({"WARNING"} if kind == "cancelled" or self.stop.is_set() else {"ERROR"}, settings.status)
+            return {"CANCELLED"}
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if self.closed:
+            return {"CANCELLED"}
+        if event.type == "ESC":
+            self.stop.set()
+            self.scene.blendlocation.status = "Cancelling… waiting for bounded request"
+        if event.type == "TIMER":
+            result = self._consume(context)
+            self.wm.progress_update(self.scene.blendlocation.progress * 100)
+            for area in context.screen.areas:
+                area.tag_redraw()
+            if result != {"RUNNING_MODAL"}:
+                self._cleanup()
+                return result
+        return {"PASS_THROUGH"}
+
+    def _cleanup(self):
+        global ACTIVE_JOB
+        if self.closed:
+            return
+        self.closed = True
+        self.wm.event_timer_remove(self.timer)
+        self.wm.progress_end()
+        ACTIVE_JOB = None
+
+    def cancel(self, context):
+        self.stop.set()
+        self._cleanup()
+
+
+class BLENDLOCATION_OT_cancel_job(bpy.types.Operator):
+    bl_idname = "blendlocation.cancel_job"
+    bl_label = "Cancel Acquisition"
+
+    def execute(self, context):
+        if ACTIVE_JOB:
+            ACTIVE_JOB.stop.set()
+            context.scene.blendlocation.status = "Cancelling… waiting for bounded request"
         return {"FINISHED"}
 
 
-CLASSES = (BlendLocationSettings, BLENDLOCATION_OT_import_terrain)
+class SiteOperator:
+    @classmethod
+    def poll(cls, context):
+        return ACTIVE_JOB is None and sites.active_site(context) is not None and context.mode == "OBJECT"
+
+
+class BLENDLOCATION_OT_manage_site(SiteOperator, bpy.types.Operator):
+    bl_idname = "blendlocation.manage_site"
+    bl_label = "Manage Site"
+    bl_options = {"REGISTER", "UNDO"}
+    action: EnumProperty(items=[("SELECT", "Select terrain", ""), ("RENAME", "Rename site", ""),
+        ("TERRAIN", "Toggle terrain", ""), ("IMAGERY", "Toggle imagery", ""),
+        ("REFERENCES", "Toggle references", ""), ("DEVELOPMENT", "Link selected to Development", ""),
+        ("PACK", "Pack site imagery", ""), ("SETTINGS", "Load site footprint", "")])
+
+    def execute(self, context):
+        try:
+            site, settings = sites.active_site(context), context.scene.blendlocation
+            terrain = sites.terrain_for_site(site)
+            if self.action == "SELECT":
+                for selected in context.selected_objects:
+                    selected.select_set(False)
+                terrain.select_set(True)
+                context.view_layer.objects.active = terrain
+            elif self.action == "RENAME":
+                if not settings.site_name.strip():
+                    raise ValueError("Enter a site name")
+                site.name = settings.site_name.strip()
+                terrain["blendlocation_site"] = site.name
+            elif self.action == "TERRAIN":
+                terrain.hide_set(not terrain.hide_get())
+                terrain.hide_render = terrain.hide_get()
+            elif self.action == "IMAGERY":
+                visible = not site.get("imagery_visible", True)
+                for material in terrain.data.materials:
+                    if material and material.get("blendlocation_imagery"):
+                        material.node_tree.nodes["BlendLocation display"].inputs[0].default_value = int(visible)
+                site["imagery_visible"] = visible
+            elif self.action == "REFERENCES":
+                visible = not site.get("references_visible", True)
+                for child in site.children:
+                    if child.get("blendlocation_role") in {"REFERENCES", "BOUNDARIES"}:
+                        child.hide_viewport, child.hide_render = not visible, not visible
+                site["references_visible"] = visible
+            elif self.action == "DEVELOPMENT":
+                destination = sites.role_collection(site, "DEVELOPMENT", "Development")
+                for selected in context.selected_objects:
+                    if not selected.get("blendlocation_role") and selected.name not in destination.objects:
+                        destination.objects.link(selected)
+            elif self.action == "PACK":
+                for material in terrain.data.materials:
+                    if material and material.get("blendlocation_imagery"):
+                        for node in material.node_tree.nodes:
+                            if node.type == "TEX_IMAGE" and node.image:
+                                node.image.pack()
+            elif self.action == "SETTINGS":
+                area = sites.area_for_site(site)
+                settings.latitude, settings.longitude = area.latitude, area.longitude
+                settings.unit = "M"
+                settings.width, settings.height = area.width_m, area.height_m
+            return {"FINISHED"}
+        except (ValueError, RuntimeError, KeyError, OSError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def evaluated_triangles(context, obj):
+    evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
+    mesh = evaluated.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        return ([tuple(evaluated.matrix_world @ vertex.co) for vertex in mesh.vertices],
+                [tuple(triangle.vertices) for triangle in mesh.loop_triangles])
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def terrain_sampler(context, terrain):
+    context.view_layer.update()
+    vertices, triangles = evaluated_triangles(context, terrain)
+    if not vertices or not triangles:
+        raise ValueError("Terrain has no sampleable surface")
+    tree = BVHTree.FromPolygons(vertices, triangles, all_triangles=True)
+    top, bottom = max(vertex[2] for vertex in vertices) + 1000, min(vertex[2] for vertex in vertices) - 1000
+    tolerance = max(.001, max(max(vertex[axis] for vertex in vertices) - min(vertex[axis] for vertex in vertices)
+                              for axis in (0, 1)) * 1e-7)
+
+    def sample(east, north):
+        location, _, _, _ = tree.ray_cast(Vector((east, north, top)), Vector((0, 0, -1)), top - bottom)
+        if location is None:
+            for offset_x, offset_y in ((-1, -1), (1, -1), (-1, 1), (1, 1), (-1, 0), (1, 0), (0, -1), (0, 1)):
+                location, _, _, _ = tree.ray_cast(Vector((east + offset_x * tolerance, north + offset_y * tolerance, top)),
+                                                Vector((0, 0, -1)), top - bottom)
+                if location is not None:
+                    return east, north, location.z
+        if location is None:
+            raise ValueError("Measurement point falls outside the actual terrain surface")
+        return tuple(location)
+    return sample, vertices, triangles
+
+
+class BLENDLOCATION_OT_boundary(SiteOperator, bpy.types.Operator):
+    bl_idname = "blendlocation.boundary"
+    bl_label = "Create Site Boundary"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        try:
+            site, settings = sites.active_site(context), context.scene.blendlocation
+            area = sites.area_for_site(site)
+            if settings.boundary_coordinates.strip():
+                points = json.loads(settings.boundary_coordinates)
+                if not isinstance(points, list) or not 3 <= len(points) <= 10000:
+                    raise ValueError("Enter 3–10,000 boundary coordinate pairs")
+                if any(not isinstance(point, list) or len(point) != 2 for point in points):
+                    raise ValueError("Boundary coordinates must be pairs")
+                points = [tuple(map(float, point)) for point in points]
+                if settings.boundary_space == "GEO":
+                    points = [area.geo_to_local(*point) for point in points]
+            else:
+                points = [(-area.width_m / 2, -area.height_m / 2), (area.width_m / 2, -area.height_m / 2),
+                          (area.width_m / 2, area.height_m / 2), (-area.width_m / 2, area.height_m / 2)]
+            values = polygon_measurements(points)
+            sample, _, _ = terrain_sampler(context, sites.terrain_for_site(site))
+            vertices = [(east, north, sample(east, north)[2] + settings.reference_offset) for east, north in points]
+            mesh = bpy.data.meshes.new("Editable site boundary")
+            mesh.from_pydata(vertices, [(index, (index + 1) % len(vertices)) for index in range(len(vertices))], [])
+            obj = bpy.data.objects.new("Site Boundary", mesh)
+            sites.tagged_object(obj, site, "BOUNDARY")
+            sites.role_collection(site, "BOUNDARIES", "Site boundaries").objects.link(obj)
+            obj.show_in_front = True
+            for key, value in values.items():
+                obj[key] = value
+            for selected in context.selected_objects:
+                selected.select_set(False)
+            obj.select_set(True)
+            context.view_layer.objects.active = obj
+            self.report({"INFO"}, f"Boundary: {values['area_m2']:,.1f} m² · {values['area_acres']:.3f} acres")
+            return {"FINISHED"}
+        except (ValueError, TypeError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+def boundary_points(obj):
+    adjacency = {vertex.index: [] for vertex in obj.data.vertices}
+    for edge in obj.data.edges:
+        start, end = edge.vertices
+        adjacency[start].append(end)
+        adjacency[end].append(start)
+    if len(adjacency) < 3 or any(len(neighbors) != 2 for neighbors in adjacency.values()):
+        raise ValueError("Boundary must be a single closed edge loop")
+    sequence, current, previous = [], min(adjacency), None
+    while current not in sequence:
+        sequence.append(current)
+        next_vertex = next(index for index in adjacency[current] if index != previous)
+        previous, current = current, next_vertex
+    if current != sequence[0] or len(sequence) != len(adjacency):
+        raise ValueError("Boundary must contain exactly one closed loop")
+    return [tuple(obj.matrix_world @ obj.data.vertices[index].co) for index in sequence]
+
+
+class BLENDLOCATION_OT_measure(SiteOperator, bpy.types.Operator):
+    bl_idname = "blendlocation.measure"
+    bl_label = "Measure Actual Terrain"
+    bl_options = {"REGISTER", "UNDO"}
+    action: EnumProperty(items=[("POINTS", "Measure points A/B", ""), ("CURSOR", "Inspect 3D cursor", ""),
+                               ("INFO", "Refresh elevation range", ""), ("BOUNDARY", "Measure edited boundary", "")], default="POINTS")
+
+    def execute(self, context):
+        try:
+            site, settings = sites.active_site(context), context.scene.blendlocation
+            factor = FEET_PER_METER if settings.measurement_units == "FT" else 1
+            units = "ft" if settings.measurement_units == "FT" else "m"
+            if self.action == "BOUNDARY":
+                obj = context.active_object
+                if (obj is None or obj.type != "MESH" or obj.get("blendlocation_role") != "BOUNDARY"
+                        or obj.name not in site.all_objects):
+                    raise ValueError("Select an editable site boundary")
+                values = polygon_measurements(boundary_points(obj))
+                for key, value in values.items():
+                    obj[key] = value
+                message = f"Area {values['area_m2']:,.1f} m² / {values['area_acres']:.3f} acres; perimeter {values['perimeter_m'] * factor:,.2f} {units}"
+            else:
+                sample, vertices, _ = terrain_sampler(context, sites.terrain_for_site(site))
+                if self.action == "INFO":
+                    minimum, maximum = min(vertex[2] for vertex in vertices), max(vertex[2] for vertex in vertices)
+                    site["elevation_min_m"], site["elevation_max_m"] = minimum, maximum
+                    message = f"Elevation {minimum * factor:.2f}–{maximum * factor:.2f} {units}"
+                elif self.action == "CURSOR":
+                    location = sample(context.scene.cursor.location.x, context.scene.cursor.location.y)
+                    site["last_cursor_elevation_m"] = location[2]
+                    message = f"Terrain elevation at cursor: {location[2] * factor:.2f} {units}"
+                else:
+                    start, end = (settings.point_a_x, settings.point_a_y), (settings.point_b_x, settings.point_b_y)
+                    if settings.point_space == "GEO":
+                        area = sites.area_for_site(site)
+                        start, end = area.geo_to_local(*start), area.geo_to_local(*end)
+                    values = distance_measurements(sample(*start), sample(*end))
+                    site["last_measurement"] = json.dumps(values)
+                    grade = f"{values['grade_percent']:.2f}%" if values["grade_percent"] is not None else "vertical / undefined"
+                    message = f"Horizontal {values['horizontal_m'] * factor:.2f} {units}; spatial {values['spatial_m'] * factor:.2f} {units}; grade {grade}"
+            site["measurement_display"], settings.status = message, message
+            self.report({"INFO"}, message)
+            return {"FINISHED"}
+        except (ValueError, RuntimeError, TypeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+class BLENDLOCATION_OT_contours(SiteOperator, bpy.types.Operator):
+    bl_idname = "blendlocation.contours"
+    bl_label = "Generate Contour Lines"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        try:
+            site, settings = sites.active_site(context), context.scene.blendlocation
+            vertices, triangles = evaluated_triangles(context, sites.terrain_for_site(site))
+            if not vertices:
+                raise ValueError("Terrain has no vertices")
+            segments = contour_segments(vertices, triangles, settings.contour_interval)
+            if not segments:
+                self.report({"INFO"}, "No contour levels cross this terrain; choose a smaller interval")
+                return {"CANCELLED"}
+            points, edges = [], []
+            for start, end in segments:
+                first = len(points)
+                points.extend([(point[0], point[1], point[2] + settings.reference_offset) for point in (start, end)])
+                edges.append((first, first + 1))
+            mesh = bpy.data.meshes.new("Terrain contour lines")
+            mesh.from_pydata(points, edges, [])
+            obj = bpy.data.objects.new(f"Contours · {settings.contour_interval:g} m", mesh)
+            sites.tagged_object(obj, site, "CONTOURS")
+            obj["terrain_revision"], obj["interval_m"] = site.get("terrain_revision", 1), settings.contour_interval
+            sites.role_collection(site, "REFERENCES", "Geographic references").objects.link(obj)
+            obj.show_in_front = True
+            self.report({"INFO"}, f"Created {len(segments)} editable contour segments")
+            return {"FINISHED"}
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+
+CLASSES = (BlendLocationSettings, BLENDLOCATION_OT_import_terrain, BLENDLOCATION_OT_cancel_job,
+           BLENDLOCATION_OT_manage_site, BLENDLOCATION_OT_boundary, BLENDLOCATION_OT_measure, BLENDLOCATION_OT_contours)
 
 
 def register():
@@ -109,6 +503,9 @@ def register():
 
 
 def unregister():
+    if ACTIVE_JOB is not None:
+        ACTIVE_JOB.stop.set()
+        ACTIVE_JOB._cleanup()
     del bpy.types.Scene.blendlocation
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
