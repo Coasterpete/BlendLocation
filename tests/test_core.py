@@ -95,10 +95,12 @@ class TerrainTests(unittest.TestCase):
 
     def test_mapzen_crop_limits(self):
         provider = providers.MapzenTerrariumProvider()
-        for width in (500, 1000, 100000):
+        for width in (500, 1000, 5000):
             zoom, (x0, x1, y0, y1) = provider._choose_zoom(geo.Area(40, -74, width, width))
             self.assertLessEqual((x1 - x0 + 1) * (y1 - y0 + 1), providers.MAX_PIXELS)
             self.assertLessEqual((x1 // 256 - x0 // 256 + 1) * (y1 // 256 - y0 // 256 + 1), providers.MAX_TILES)
+        with self.assertRaisesRegex(ValueError, "zoom was not lowered"):
+            provider._choose_zoom(geo.Area(40, -74, 100000, 100000))
 
 
 class PickerTests(unittest.TestCase):

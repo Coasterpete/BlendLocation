@@ -1,18 +1,32 @@
-# BlendLocation 0.3.0
+# BlendLocation 0.4.0 — Terrain M2
 
-BlendLocation is a GPL-3.0 extension for Blender **5.2.2+** that creates editable geographic sites: real elevation terrain, geographically aligned aerial materials, persistent site metadata, boundaries, measurements and contour lines. No paid mapping account, external GIS application or additional Python package is required for the online workflow.
+BlendLocation is a GPL-3.0 extension for Blender **5.2.2+** that creates editable geographic sites: real elevation terrain, geographically aligned aerial materials, persistent site metadata, boundaries, measurements and contour lines. No paid mapping account is required. Mapzen needs no additional Python packages; native GeoTIFF sources require optional Rasterio and pyproj dependencies matching Blender's Python.
 
 ## Install and create a site
 
-1. In Blender, use **Preferences → Get Extensions → Install from Disk** and choose `dist/blendlocation-0.3.0.zip`.
+1. In Blender, use **Preferences → Get Extensions → Install from Disk** and choose `dist/blendlocation-0.4.0.zip`.
 2. Open **3D View → N sidebar → BlendLocation**. Use a scene with **Unit Scale = 1**; one Blender unit represents one meter.
-3. In **Location**, open **Add Location**. Draw a rectangle, move it by dragging inside, resize its corners, pan with middle/right drag, and zoom with the mouse wheel. OSM street maps and USGS aerial previews remain available. Numerical latitude, longitude, width and height are also supported.
-4. In **Terrain**, choose Mapzen and a sampling setting. In **Imagery**, choose USGS NAIP Plus, Ohio OSIP, a local georeferenced PNG, or DEM only. Texture quality and terrain sampling are independent.
+3. In **Location**, open **Add Location**. Search for a place, street address, or coordinates with **Search**, then click a result to move the map and rectangle there while keeping its width and height. Draw a rectangle, move it by dragging inside, resize its corners, pan with middle/right drag, and zoom with the mouse wheel. OSM street maps and USGS aerial previews remain available. Numerical latitude, longitude, width and height are also supported.
+4. In **Terrain**, choose Mapzen, USGS 3DEP, or a local DEM GeoTIFF and a sampling setting. For USGS, set up the optional raster dependencies and use **Check Native DEM Availability**. New scenes start with **DEM only**. Select USGS NAIP Plus, Ohio OSIP or a local georeferenced PNG explicitly to add imagery during import or later. Texture quality and terrain sampling are independent. Explicit imagery failures leave the site unchanged.
 5. Use **Check Selection Coverage** for an online catalog check. Selection estimates show texture dimensions, bounded export count, effective pixel size and approximate working memory. Coverage intersection does not guarantee imagery at every pixel; alpha coverage is measured during import.
 6. In the picker, **Confirm** copies the footprint into Location; **Import Site** confirms and creates terrain and imagery together. **Cancel / Esc** discards the picker footprint. **Create Geographic Site** also works directly from numerical input.
 7. Switch the viewport to **Material Preview** or **Rendered** to see the aerial material on the actual terrain. Solid viewport mode does not show image textures.
 
 GUI acquisition runs in a background worker. The main thread displays tile progress and commits the completed Blender data. Use **Cancel Acquisition** or **Esc** before commit to leave the scene unchanged; an in-flight HTTP request can take up to its timeout to stop. Python `EXEC_DEFAULT` calls run synchronously for scripting and headless tests.
+
+## Terrain M2: native DEMs, mesh spacing and source detail
+
+Choose **Ultra 1 m**, **Very High 2 m**, **High 5 m**, **Standard 10 m** (default), **Low 25 m** or **Regional 90 m**. Exact-footprint meshes use equal intervals no larger than the requested spacing. The Terrain panel distinguishes the requested and generated mesh spacings, delivered raster spacing, and established native source resolution. Site metadata keeps source CRS, datum, units, lineage and sampling method. Finer interpolation adds vertices while preserving the limits of source detail and accuracy.
+
+Mapzen supports zooms 0–15 for 256-pixel Terrarium tiles. Its mixed native DEM resolution varies and remains **unknown** at the site level in this release. The zoom-15 limit is reported when tile pixels are coarser than the requested mesh. Resource limits and missing tiles produce explicit errors, without changing the selected mesh spacing or substituting synthetic elevation.
+
+Terrain import supports bounded single meshes up to **1,100,000 vertices**, with configurable lower vertex budgets, a **1024 MB** default terrain memory estimate budget, and a **64-tile** default DEM budget. Memory estimates exclude existing scene data, undo and imagery. The former 512 × 512 restriction is removed: a 600 × 600 m site at 1 m creates 601 × 601 vertices. A 5 × 5 km site at 1 m needs **25,010,001 vertices** and is explicitly rejected. Choose a smaller footprint or explicitly choose coarser spacing.
+
+**USGS 3DEP:** project-based 1-meter DEMs are discovered through TNM Access, checked for complete catalog and native raster coverage, then acquired through bounded cached GeoTIFF/COG byte ranges. CRS, pixel spacing, elevation units, vertical datum and per-product lineage are recorded. Select Ultra to use genuine project 1 m data where available. Lower-resolution 1/3 arc-second DEMs require an explicit choice. S1M is a separate limited-coverage option: its delivered 1 m grid can contain coarser backfill, so native input resolution remains unknown without spatial-lineage validation. No automatic Mapzen fallback occurs.
+
+**Local DEM GeoTIFF:** import downloaded DEMs using their actual CRS and affine transform. The affine establishes delivered cell spacing. Upstream source detail depends on independently documented lineage. Adjacent same-grid files can be separated with `|`; missing vertical datum/units require a documented user declaration. GeoTIFF support is optional and no binary dependency is bundled. See [Terrain M2 dependency installation, supported products, accuracy and validation](docs/TERRAIN_M2_0.4.0.md).
+
+**Remaining work:** multi-object Blender chunk import is reserved for M3. The mesh/UV commit remains synchronous. Cross-project vertical reconciliation, incompatible-lattice seam blending and S1M spatial-lineage validation are not implemented. Ohio OSIP aerial imagery is not an elevation source; downloaded Ohio DEM GeoTIFFs can use the general local raster pipeline.
 
 ## Manage a site
 
@@ -42,7 +56,7 @@ Enter points A/B in local meters or geographic coordinates and click **Measure A
 
 Uses the existing [USGS NAIP Plus ImageServer](https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer?f=pjson) with its NaturalColor rendering rule. Catalog envelopes are checked per tile. WGS84 `exportImage` requests explicitly disable aspect-ratio adjustment; returned extents, CRS and pixel dimensions must match the request. Available acquisition-date/year fields, catalog names, access time and attribution are recorded. Imagery dates and detail vary; higher requested resolution cannot create source detail.
 
-**Validation limitation:** the USGS catalog endpoint returned repeated HTTP 504/read timeouts during this development pass, including a small point query. Its request, coverage, alignment, retry and cache paths pass offline tests, but a live USGS import could not be confirmed. Failed acquisition leaves the scene intact. Ohio OSIP was validated with real 5 × 5 km imagery and terrain; USGS users may need to retry when its service recovers or supply local imagery.
+**Service availability varies.** Earlier catalog requests timed out. The 0.4.0 hardening pass acquired one live aerial preview and one 50 × 50 m site-imagery asset at Redhaw, Ohio. A failed explicit imagery request leaves the scene intact. Retry, choose DEM only or choose another imagery source if the service is unavailable. Ohio OSIP has live Blender site-import evidence.
 
 ### Ohio Statewide Imagery Program
 
@@ -71,13 +85,19 @@ Rotated world files, GeoTIFF, automatic `.prj` interpretation, other CRSs, JPEG 
 
 OSM tiles are used **only for visible picker previews**, with the existing identification, attribution, conditional caching and 20-visible-tile cap. They are never a site texture source or a bulk offline download. See [OSM tile policy](https://operations.osmfoundation.org/policies/tiles/). USGS previews remain separate from site imagery and do not cap terrain texture resolution.
 
+The compact picker defaults to **640 × 384 px**. Adjust **Map W / H** in its sidebar. Dimensions are remembered for the current Blender session and clamped around the sidebar and tool shelf. Replacement tiles appear progressively, and revisits reuse a bounded image/texture cache. Map and Aerial have independent workers. **Retry Preview** reacquires corrupt images after Blender reports a decode failure, with version checks protecting newer cache entries. See [preview performance and verification](docs/PREVIEW_PERFORMANCE_0.4.md).
+
+Location search uses **Photon**, subject to its [fair-use terms](https://photon.komoot.io/) ([provider documentation](https://github.com/komoot/photon#demo-server)): moderate project use is allowed; extensive usage may be throttled or banned and availability is not guaranteed. Only clicking **Search** submits a place/address to the service; typing and panning do not send searches. Requests identify BlendLocation, run one at a time at no more than one per second per Blender process, return at most five results, and have a 10-second timeout with no automatic retries. HTTP 429/503 honor `Retry-After`. Responses, including empty results, use the existing atomic cache infrastructure in `Data cache/geocoding/photon`, with server expiry or seven days by default. Results show OpenStreetMap attribution, also available in Aerial preview. For larger deployments, use your own Photon server: set `BLENDLOCATION_PHOTON_URL` to its full API URL (for example, `https://your-server.example/api/`) before starting Blender.
+
+Coordinates resolve locally in latitude, longitude order: `40.7, -74`, `40.7 N, 74 W`, or `40°42'46"N, 74°0'21"W`. A result moves the temporary picker footprint only after validating the entire rectangle against the existing geographic limits. Width/height edits made during a search are preserved. **Confirm**, **Import Site**, and **Cancel / Esc** retain their existing behavior. Searching, empty results, errors and retries leave the current footprint available; background results from cancelled or superseded searches are ignored.
+
 Choose **Offline fixture** terrain and **Offline quadrants** imagery for a network-free test site. The synthetic image has red/green northern quadrants and blue/yellow southern quadrants, making orientation mistakes detectable. No third-party raster is bundled.
 
 ## Coordinates, limits and caching
 
 Blender coordinates are X east, Y north, Z source elevation in meters. WGS84 ellipsoid radii at the site center define a reversible local linear metric approximation. The same transform drives terrain, image UVs and geographic tools. This is not a surveyed projected CRS or a vertical-datum conversion. DEM vertical datums and accuracy vary. The UI reports estimated east/west scale variation above 0.1%; curvature, source uncertainty and datum differences still apply. For large/high-latitude sites, use an appropriate external projection workflow when precision matters.
 
-Sites must fit within ±85.0511° latitude, avoid the antimeridian and measure 50–100,000 m along each axis. Mapzen imports sample source pixels just outside the selected bounds and bilinearly interpolate boundary elevations. The mesh therefore respects the exact selected footprint instead of shrinking to interior source pixel centers. Interior samples remain source values. Mesh sampling coarsens automatically to stay within 16 DEM tiles and 512 × 512 support samples; clipping may add two boundary rows/columns. Source pixels are not a guarantee of underlying DEM resolution.
+Sites must fit within ±85.0511° latitude, avoid the antimeridian and measure 50–100,000 m along each axis. Mapzen imports include source pixels just outside the selected bounds, then bilinearly resample onto the requested mesh lattice. The mesh respects the exact selected footprint instead of shrinking to interior source pixel centers. Support rasters default to a 4-million-sample limit, separately from output mesh limits. Budget errors do not automatically lower the zoom or mesh density. Source pixels are not a guarantee of underlying DEM resolution.
 
 Texture quality requests 4, 2, 1 or 0.5 m/pixel independently of mesh density. Every online image export is at most 1024 × 1024; a site uses at most 64 exports, at most 8192 pixels along either axis, and 1–32 megapixels (16 MP default). The planner reduces quality to fit these limits and reports the resulting resolution. Each export also needs catalog/metadata/image HTTP requests. Acquisition is sequential (one request at a time), retries transient errors at most twice, and bounds imagery responses to 12 MB and metadata to 1 MB. Memory estimates include raster and Blender-image working space but exclude other scene data. No LOD system is required.
 
@@ -87,26 +107,33 @@ The configurable cache defaults to `%LOCALAPPDATA%/BlendLocation` on Windows, or
 
 ## Architecture and validation
 
-- `geo.py`, `terrain.py`, `providers.py`, `terrarium.py`: shared metric conversion, validated raster decoding, bounded DEM acquisition and exact-footprint interpolation.
+- `geo.py`, `terrain.py`, `dem_base.py`, `providers.py`, `terrarium.py`: shared metric conversion, validated raster decoding, bounded DEM acquisition and exact-footprint interpolation.
+- `usgs.py`, `dem_http.py`: TNM product discovery, GeoTIFF/COG native windows, CRS and datum validation, bounded cached HTTP ranges. Rasterio and pyproj are optional runtime dependencies.
 - `imagery.py`: provider interface, export planning, persistent tile cache, north-to-south PNG assembly, local world-file interpretation and geographic UV mapping. Additional authorized providers implement `SiteImageryProvider.fetch` and return `RasterAsset`.
 - `acquisition.py`: cancellable, Blender-independent acquisition. `operators.py`: worker/modal bridge, site management, evaluated-mesh sampling, boundary and contour tools.
 - `sites.py`: Blender collection organization, metadata/schema, UUID/revisions, transactional mesh/material preparation and replacement.
 - `picker.py`, `map_math.py`, `map_imagery.py`: preserved native map picker and separate visible-map providers. `ui.py`: Location, Terrain, Imagery and Site sections.
 
-Run with Python 3.11+ and Blender 5.2.2+ in the 5.2.x line:
+Run with Python 3.11+ and Blender 5.2.2 or newer. For an exact Blender version, pass `--blender PATH`. See the [release validation record](docs/RELEASE_VALIDATION_0.4.0.md) for tested Windows x64 versions, service results and remaining manual checks.
 
 ```sh
 python -m unittest discover -s tests -v
 python tools/blender.py build
 python tools/blender.py test
+python tools/blender.py test --geodeps dist/geodeps313
+python tools/blender.py test --geodeps dist/geodeps313 --live-usgs-dem
 python tools/blender.py test --live-provider OHIO
 ```
 
-The driver searches a portable Blender under `dist/runtime`, PATH and common install locations. Override with `--blender PATH` or `BLENDER_EXECUTABLE`. All Blender preferences, extension repositories and test data use temporary directories inside this project's `dist`; normal Blender preferences and installed extensions are not changed. `build` validates the source manifest, builds the installable ZIP and validates it. `test` installs/enables the ZIP only in that temporary profile, checks 1/2/5/20 km synthetic textured sites, source replacement, identity/modifier preservation, rollback, measurements, contours and registration, then opens the saved file in a separate Blender process after deleting fixture cache images.
+The driver searches a portable Blender under `dist/runtime`, PATH and common install locations. Override with `--blender PATH` or `BLENDER_EXECUTABLE`. All Blender preferences, extension repositories and test data use temporary directories inside this project's `dist`; normal Blender preferences and installed extensions are not changed. `build` validates the source manifest, builds the installable ZIP and validates it. `test` installs/enables the ZIP only in that temporary profile, checks 1/2/5/20 km synthetic textured sites at explicit Regional sampling, a 600 m site at 1 m, source replacement, legacy enum/site compatibility, identity/modifier preservation, rollback, memory rejection, measurements, contours and registration, then opens the saved file in a separate Blender process after deleting fixture cache images.
 
 The opt-in live acceptance test imports a real northern Ohio 5 km site, packs a 2500 × 2500 image onto Mapzen terrain, replaces imagery while preserving an independent development object, renders a preview and saves/reopens the scene. Artifacts remain under `dist/live-validation`. `tools/live_smoke.py` is an additional opt-in provider-only diagnostic.
 
-See [the implementation report](docs/IMPLEMENTATION_0.3.0.md) and [manual GUI acceptance checks](docs/MANUAL_TESTING.md). Automated tests do not claim GUI picker interaction or RidgePath integration was manually verified in this pass.
+The separate `--live-usgs-dem` test acquires an authentic project 1 m DEM for a 50 m site and imports it headlessly with synthetic imagery to verify geographic UVs. `tools/usgs_probe.py` runs genuine DEM diagnostics without Blender. See the M2 report for dependency setup and actual results; missing optional libraries skip the offline raster cases explicitly.
+
+See [Terrain M2 workflow and development report](docs/TERRAIN_M2_0.4.0.md), [Terrain M1 version notes](docs/TERRAIN_M1_0.4.0.md), the historical [0.3 implementation report](docs/IMPLEMENTATION_0.3.0.md) and [manual GUI acceptance checks](docs/MANUAL_TESTING.md). Automated tests do not claim GUI picker interaction or RidgePath integration was manually verified in this pass.
+
+See [development roadmap](ROADMAP.md) and [geographic provider evaluation](docs/GEOGRAPHIC_PROVIDERS.md) for planned releases and future data sources.
 
 ## License
 

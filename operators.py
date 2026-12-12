@@ -10,12 +10,14 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, Po
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from .acquisition import acquire
+from .acquisition import acquire, terrain_preflight
 from .geo import Area
 from .imagery import Cancelled, SITE_PROVIDERS, check_cancel
 from .map_imagery import cache_root
 from . import sites
 from .site_tools import FEET_PER_METER, contour_segments, distance_measurements, polygon_measurements
+from .terrain import SAMPLING_ITEMS, DEFAULT_SAMPLING_M, MAX_SINGLE_MESH_VERTICES
+from .providers import provider_from_options
 
 ACTIVE_JOB = None
 
@@ -32,15 +34,36 @@ class BlendLocationSettings(bpy.types.PropertyGroup):
     unit: EnumProperty(name="Units", items=[("KM", "Kilometers", ""), ("M", "Meters", "")], default="KM")
     provider: EnumProperty(name="Elevation", items=[
         ("MAPZEN", "Mapzen Terrain Tiles", "Public Terrarium tiles from AWS"),
-        ("FIXTURE", "Offline fixture", "Synthetic terrain for offline validation")], default="MAPZEN")
-    sampling_m: EnumProperty(name="Terrain sampling", items=[("10", "Fine · ~10 m", "Source and tile limits apply"),
-        ("25", "Standard · ~25 m", "Source accuracy varies"), ("90", "Coarse · ~90 m", "Lower mesh density")], default="25")
+        ("FIXTURE", "Offline fixture", "Synthetic terrain for offline validation"),
+        ("USGS", "USGS 3DEP", "Native DEM GeoTIFFs discovered through TNM Access"),
+        ("LOCAL_DEM", "Local DEM GeoTIFF", "Import downloaded DEMs with their actual CRS and metadata")], default="MAPZEN")
+    usgs_dataset: EnumProperty(name="USGS product", items=[
+        ("PROJECT", "Project-based 1 meter", "Native project DEMs; coverage varies"),
+        ("S1M", "Seamless 1 meter (S1M)", "Limited availability; coverage is still growing"),
+        ("10M", "1/3 arc-second (~10 m)", "Explicit lower-resolution choice; 1 m output remains resampled")], default="PROJECT")
+    local_dem: StringProperty(name="DEM GeoTIFF(s)", description="Absolute paths; separate adjacent files with |")
+    dem_vertical_datum: StringProperty(name="Documented vertical datum", description="Required only if missing in the local raster metadata")
+    dem_elevation_unit: EnumProperty(name="Documented elevation units", items=[
+        ("AUTO", "Read metadata", "Reject missing units"), ("meters", "Meters", ""),
+        ("feet", "International feet", ""), ("US survey feet", "US survey feet", "")], default="AUTO")
+    dem_coverage_status: StringProperty(default="Elevation coverage not checked")
+    dem_coverage_key: StringProperty()
+    # Keep the original numeric enum identifiers/order for saved .blend RNA
+    # values; Blender persists static enums as integers. New values append.
+    sampling_m: EnumProperty(name="Requested sampling", items=[
+        (*item, {"10": 0, "25": 1, "90": 2, "1": 3, "2": 4, "5": 5}[item[0]])
+        for item in SAMPLING_ITEMS], default=str(DEFAULT_SAMPLING_M))
+    max_terrain_vertices: IntProperty(name="Terrain vertex budget", default=MAX_SINGLE_MESH_VERTICES,
+        min=4, max=MAX_SINGLE_MESH_VERTICES, description="M1 single-mesh safety ceiling; requests above the budget fail")
+    terrain_memory_mb: IntProperty(name="Terrain memory budget (MB)", default=1024, min=64, max=16384,
+        description="Planning estimate; excludes existing scene, undo and imagery")
+    max_dem_tiles: IntProperty(name="DEM tile budget", default=64, min=1, max=256)
     imagery_provider: EnumProperty(name="Site imagery", items=[
-        ("NONE", "DEM only", "Terrain without imagery, anywhere DEM is available"),
-        ("USGS", "USGS NAIP Plus", "USGS / USDA imagery; US coverage varies"),
-        ("OHIO", "Ohio OSIP", "Public State of Ohio orthophotography"),
-        ("LOCAL", "Local georeferenced PNG", "North-up PNG and world file"),
-        ("FIXTURE", "Offline quadrants", "Synthetic alignment test")], default="USGS")
+        ("NONE", "DEM only", "Terrain without imagery, anywhere DEM is available", 0),
+        ("USGS", "USGS NAIP Plus", "Optional online imagery; coverage and availability vary", 1),
+        ("OHIO", "Ohio OSIP", "Public State of Ohio orthophotography", 2),
+        ("LOCAL", "Local georeferenced PNG", "North-up PNG and world file", 3),
+        ("FIXTURE", "Offline quadrants", "Synthetic alignment test", 4)], default="NONE")
     imagery_quality: EnumProperty(name="Texture quality", items=[
         ("DRAFT", "Draft · 4 m/px", ""), ("STANDARD", "Standard · 2 m/px", ""),
         ("HIGH", "High · 1 m/px", ""), ("VERY_HIGH", "Very high · 0.5 m/px", "Source and resource limits apply")], default="STANDARD")
@@ -81,6 +104,11 @@ def options_from_settings(settings):
     if not settings.cache_dir.strip():
         raise ValueError("Choose a cache directory before acquiring geographic data")
     return {"provider": settings.provider, "sampling_m": float(settings.sampling_m),
+            "max_terrain_vertices": settings.max_terrain_vertices, "terrain_memory_mb": settings.terrain_memory_mb,
+            "max_dem_tiles": settings.max_dem_tiles,
+            "usgs_dataset": settings.usgs_dataset, "local_dem": settings.local_dem,
+            "dem_vertical_datum": settings.dem_vertical_datum,
+            "dem_elevation_unit": "" if settings.dem_elevation_unit == "AUTO" else settings.dem_elevation_unit,
             "imagery_provider": settings.imagery_provider, "imagery_quality": settings.imagery_quality,
             "max_megapixels": settings.max_megapixels, "max_requests": settings.max_requests,
             "refresh_imagery": settings.refresh_imagery, "pack_imagery": settings.pack_imagery,
@@ -88,16 +116,28 @@ def options_from_settings(settings):
             "cache_dir": bpy.path.abspath(settings.cache_dir), "site_name": settings.site_name}
 
 
+def dem_coverage_key(area, options):
+    return json.dumps([area.bounds, options.get("usgs_dataset", "PROJECT"), options["sampling_m"],
+                       options.get("max_terrain_vertices"), options.get("terrain_memory_mb")])
+
+
 def _worker(results, area, options, mode, stop):
     try:
-        if mode == "COVERAGE":
+        if mode == "DEM_COVERAGE":
+            results.put(("progress", (.02, "Checking USGS coverage, native metadata and NoData…")))
+            result = provider_from_options(options).check_coverage(area, stop)
+        elif mode == "COVERAGE":
             provider = SITE_PROVIDERS[options["imagery_provider"]](Path(options["cache_dir"]) / "site_imagery" / options["imagery_provider"].lower())
             query = urlencode({"where": provider.where, "geometry": ",".join(map(str, area.bounds)), "inSR": 4326,
                 "geometryType": "esriGeometryEnvelope", "spatialRel": "esriSpatialRelIntersects", "returnCountOnly": "true", "f": "json"})
-            count = provider._json(f"{provider.endpoint}/query?{query}", stop).get("count")
+            try:
+                count = provider._json(f"{provider.endpoint}/query?{query}", stop).get("count")
+            except (RuntimeError, ValueError) as exc:
+                check_cancel(stop)
+                raise ValueError(f"Imagery catalog check failed: {exc}. Retry or select a different imagery source.") from exc
             if not isinstance(count, int):
                 raise ValueError("Service returned invalid coverage information")
-            result = (f"{count} catalog footprint(s) intersect; pixel coverage checked on import" if count
+            result = (f"{count} catalog footprint(s) intersect Location; pixel coverage checked on import" if count
                       else "No catalog coverage; choose DEM only or local imagery")
         else:
             result = acquire(area, options, mode, lambda fraction, message: results.put(("progress", (fraction, message))), stop)
@@ -113,7 +153,8 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
     bl_description = "Acquire a complete site; Esc cancels before scene data is committed"
     bl_options = {"REGISTER", "UNDO"}
     mode: EnumProperty(items=[("IMPORT", "Create site", ""), ("TERRAIN", "Update terrain", ""),
-                              ("IMAGERY", "Update imagery", ""), ("COVERAGE", "Check coverage", "")], default="IMPORT")
+                              ("IMAGERY", "Update imagery", ""), ("COVERAGE", "Check coverage", ""),
+                              ("DEM_COVERAGE", "Check native DEM availability", "")], default="IMPORT")
 
     @classmethod
     def poll(cls, context):
@@ -121,7 +162,7 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
 
     def _prepare(self, context):
         settings = context.scene.blendlocation
-        self.target = sites.active_site(context) if self.mode in {"TERRAIN", "IMAGERY"} else None
+        self.target = sites.active_site(context) if self.mode in {"TERRAIN", "IMAGERY", "DEM_COVERAGE"} else None
         if self.mode in {"TERRAIN", "IMAGERY"} and self.target is None:
             raise ValueError("Select an existing BlendLocation site")
         self.area = sites.area_for_site(self.target) if self.target else settings_area(settings)
@@ -131,7 +172,11 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         if self.target:
             sites.terrain_for_site(self.target)
         self.acquisition_options = options_from_settings(settings)
-        network = ((self.mode in {"IMPORT", "TERRAIN"} and settings.provider == "MAPZEN") or
+        if self.mode in {"IMPORT", "TERRAIN"}:
+            terrain_preflight(self.area, self.acquisition_options)
+        if self.mode == "DEM_COVERAGE" and settings.provider != "USGS":
+            raise ValueError("Native DEM availability checks apply to USGS 3DEP")
+        network = ((self.mode in {"IMPORT", "TERRAIN", "DEM_COVERAGE"} and settings.provider in {"MAPZEN", "USGS"}) or
                    (self.mode in {"IMPORT", "IMAGERY", "COVERAGE"} and settings.imagery_provider in {"USGS", "OHIO"}))
         if self.mode == "COVERAGE" and settings.imagery_provider not in {"USGS", "OHIO"}:
             raise ValueError("Coverage checks apply to USGS and Ohio imagery")
@@ -141,6 +186,11 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         settings.progress, settings.status = 0, "Starting acquisition…"
 
     def _commit(self, context, result):
+        if self.mode == "DEM_COVERAGE":
+            settings = self.scene.blendlocation
+            settings.dem_coverage_status = result.message
+            settings.dem_coverage_key = dem_coverage_key(self.area, self.acquisition_options)
+            return result.message
         if self.mode == "COVERAGE":
             self.scene.blendlocation.coverage_status = result
             return result
@@ -158,7 +208,8 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
                 sites.replace_imagery(self.target, asset, self.acquisition_options["pack_imagery"])
         if asset:
             self.scene.blendlocation.coverage_status = f"Imagery covers {asset.metadata.get('coverage_fraction', 1):.1%} of pixels"
-        return f"{self.mode.title()} complete · {self.target.name}"
+        notice = " · ".join(grid.notices) if grid else ""
+        return f"{self.mode.title()} complete · {self.target.name}" + (f" · {notice}" if notice else "")
 
     def execute(self, context):
         try:

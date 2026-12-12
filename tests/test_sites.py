@@ -298,7 +298,7 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(asset.width, 32)
         self.assertTrue(asset.path.is_file())
         self.assertEqual(progress, sorted(progress))
-        with patch.object(acquisition.FixtureProvider, "fetch", side_effect=AssertionError("DEM must not be requested")):
+        with patch.object(providers.FixtureProvider, "fetch", side_effect=AssertionError("DEM must not be requested")):
             grid, asset = acquisition.acquire(self.area, self.options, mode="IMAGERY")
         self.assertIsNone(grid)
         self.assertEqual(asset.metadata["provider"], "FIXTURE")
@@ -311,6 +311,13 @@ class AcquisitionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Choose an imagery"):
             acquisition.acquire(self.area, self.options, mode="IMAGERY")
 
+    def test_explicit_imagery_failure_does_not_return_dem_only(self):
+        self.options["imagery_provider"] = "USGS"
+        provider = imagery.SITE_PROVIDERS["USGS"]
+        with patch.object(provider, "fetch", side_effect=RuntimeError("catalog timed out")):
+            with self.assertRaisesRegex(ValueError, "USGS imagery acquisition failed: catalog timed out"):
+                acquisition.acquire(self.area, self.options)
+
     def test_cancelled_acquisition_does_not_create_assets(self):
         stop = threading.Event()
         stop.set()
@@ -319,7 +326,7 @@ class AcquisitionTests(unittest.TestCase):
         self.assertFalse(list(Path(self.temp.name).rglob("*.png")))
 
     def test_dem_retry_uses_completed_cache_without_infinite_retries(self):
-        with patch.object(acquisition.FixtureProvider, "fetch", side_effect=RuntimeError("network unavailable")) as fetch:
+        with patch.object(providers.FixtureProvider, "fetch", side_effect=RuntimeError("network unavailable")) as fetch:
             with patch.object(acquisition.time, "sleep"):
                 with self.assertRaisesRegex(RuntimeError, "network unavailable"):
                     acquisition.acquire(self.area, self.options)

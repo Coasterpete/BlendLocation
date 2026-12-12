@@ -1,4 +1,4 @@
-"""Opt-in real 5 km site acquisition, render, save/reopen and imagery update."""
+"""Opt-in real site acquisition, CPU render, save/reopen and imagery update."""
 import importlib
 import json
 import os
@@ -14,8 +14,10 @@ output = Path(os.environ["BLENDLOCATION_LIVE_DIR"])
 output.mkdir(parents=True, exist_ok=True)
 settings = bpy.context.scene.blendlocation
 settings.latitude, settings.longitude = 41.2, -82.7
-settings.unit, settings.width, settings.height = "M", 5000, 5000
+size = int(os.environ.get("BLENDLOCATION_LIVE_SIZE", "5000"))
+settings.unit, settings.width, settings.height = "M", size, size
 settings.provider = "MAPZEN"
+settings.sampling_m = "10" if size >= 500 else "5"
 settings.imagery_provider = os.environ["BLENDLOCATION_LIVE_PROVIDER"]
 settings.imagery_quality, settings.pack_imagery = "STANDARD", True
 settings.cache_dir = str(output / "blender-cache")
@@ -26,12 +28,12 @@ terrain = sites.terrain_for_site(site)
 assert terrain.type == "MESH" and len(terrain.data.vertices) > 1000
 assert len(terrain.data.uv_layers) >= 1
 asset = sites.stored_asset(site)
-assert asset.width == 2500 and asset.height == 2500
+assert asset.width == (size + 1) // 2 and asset.height == (size + 1) // 2
 assert asset.metadata["coverage_fraction"] > .95
 image = terrain.data.materials[0].node_tree.nodes["BlendLocation imagery"].image
 assert image.packed_file is not None
 identity, object_pointer = site["blendlocation_id"], terrain.as_pointer()
-bpy.ops.mesh.primitive_cube_add(size=30, location=(100, 100, site["elevation_max_m"] + 30))
+bpy.ops.mesh.primitive_cube_add(size=size * .006, location=(size * .02, size * .02, site["elevation_max_m"] + size * .006))
 development = bpy.context.object
 development.name = "Independent live development"
 development["preserve_me"] = True
@@ -45,9 +47,9 @@ camera_data = bpy.data.cameras.new("Site preview camera")
 camera = bpy.data.objects.new("Site preview camera", camera_data)
 scene.collection.objects.link(camera)
 target = Vector((0, 0, site["elevation_min_m"]))
-camera.location = (-4200, -5400, 6500)
+camera.location = (-size * .84, -size * 1.08, target.z + size * 1.3)
 camera.rotation_euler = (target - camera.location).to_track_quat("-Z", "Y").to_euler()
-camera_data.type, camera_data.ortho_scale = "ORTHO", 8000
+camera_data.type, camera_data.ortho_scale = "ORTHO", size * 1.6
 camera_data.clip_end = 100000
 scene.camera = camera
 sun_data = bpy.data.lights.new("Site preview sun", "SUN")
@@ -69,7 +71,7 @@ assert max(preview_pixels[0::4]) - min(preview_pixels[0::4]) > .15, "Rendered pr
 bpy.data.images.remove(preview)
 filepath = output / "live-site.blend"
 report = {"blender": bpy.app.version_string, "provider": asset.metadata["provider"],
-          "site_size_m": 5000, "vertices": len(terrain.data.vertices), "faces": len(terrain.data.polygons),
+          "site_size_m": size, "vertices": len(terrain.data.vertices), "faces": len(terrain.data.polygons),
           "image_size": [asset.width, asset.height], "coverage": asset.metadata["coverage_fraction"],
           "elevation_range_m": [site["elevation_min_m"], site["elevation_max_m"]],
           "imagery_update_preserved_object": True, "site_id": identity,
@@ -79,7 +81,7 @@ bpy.ops.wm.open_mainfile(filepath=str(filepath))
 loaded = bpy.context.scene.blendlocation.active_site
 assert loaded["blendlocation_id"] == identity
 loaded_image = sites.terrain_for_site(loaded).data.materials[0].node_tree.nodes["BlendLocation imagery"].image
-assert loaded_image.packed_file is not None and tuple(loaded_image.size) == (2500, 2500)
+assert loaded_image.packed_file is not None and tuple(loaded_image.size) == (asset.width, asset.height)
 assert bpy.data.objects["Independent live development"]["preserve_me"]
 report["save_reopen_verified"] = True
 (output / "blender-live-report.json").write_text(json.dumps(report, indent=2), encoding="utf8")

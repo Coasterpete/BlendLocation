@@ -6,7 +6,7 @@ import uuid
 import bpy
 
 from .geo import Area
-from .terrain import mesh_data
+from .terrain import MAX_SINGLE_MESH_VERTICES, mesh_data
 
 SCHEMA = 2
 UV_NAME = "BlendLocation Geographic"
@@ -70,6 +70,8 @@ def upgrade_site(site, terrain):
 
 
 def new_mesh(grid, area):
+    if len(grid.longitudes) * len(grid.latitudes) > MAX_SINGLE_MESH_VERTICES:
+        raise ValueError("Terrain exceeds M1 single-mesh safety limit; multi-object chunk import is not yet available")
     vertices, faces = mesh_data(grid, area)
     mesh = bpy.data.meshes.new("BlendLocation terrain")
     try:
@@ -155,14 +157,29 @@ def stored_asset(site):
     return RasterAsset(Path(data["path"]), data["width"], data["height"], tuple(data["bounds"]), data["crs"], data["metadata"])
 
 
-def dem_metadata(grid):
-    values = [value for row in grid.elevations for value in row]
+def dem_metadata(grid, area):
+    west, south = area.geo_to_local(grid.latitudes[-1], grid.longitudes[0])
+    east, north = area.geo_to_local(grid.latitudes[0], grid.longitudes[-1])
     return {"dem_provider": grid.provider, "dem_zoom": grid.zoom if grid.zoom is not None else -1,
-            "source_crs": "EPSG:3857 (Terrarium tile grid)" if grid.provider == "mapzen_terrarium" else "EPSG:4326 (synthetic grid)",
-            "dem_dataset": "https://registry.opendata.aws/terrain-tiles/" if grid.provider == "mapzen_terrarium" else "Synthetic offline fixture",
+            "source_crs": "EPSG:3857 (Terrarium tile grid)" if grid.provider == "mapzen_terrarium" else
+                          "EPSG:4326 (synthetic grid)" if grid.source.synthetic else
+                          grid.source.horizontal_crs or "Provider WGS84 sampling axes",
+            "dem_dataset": "https://registry.opendata.aws/terrain-tiles/" if grid.provider == "mapzen_terrarium" else grid.source.description,
             "dem_columns": len(grid.longitudes), "dem_rows": len(grid.latitudes),
-            "elevation_min_m": min(values), "elevation_max_m": max(values),
-            "dem_attribution": "https://github.com/tilezen/joerd/blob/master/docs/attribution.md" if grid.provider == "mapzen_terrarium" else "Synthetic offline fixture",
+            "requested_sampling_m": grid.requested_spacing_m if grid.requested_spacing_m is not None else -1.0,
+            "mesh_spacing_xy_m": [(east - west) / (len(grid.longitudes) - 1),
+                                  (north - south) / (len(grid.latitudes) - 1)],
+            "native_source_resolution_m": grid.source.native_resolution_m if grid.source.native_resolution_m is not None else -1.0,
+            "source_tile_spacing_m": grid.source.tile_spacing_m if grid.source.tile_spacing_m is not None else -1.0,
+            "delivered_raster_spacing_m": grid.source.raster_spacing_m if grid.source.raster_spacing_m is not None else -1.0,
+            "dem_upstream_detail": grid.source.upstream_detail,
+            "elevation_resampled": grid.resampled, "elevation_synthetic": grid.source.synthetic,
+            "elevation_sampling_method": "Bilinear resampling" if grid.resampled else "Provider grid values",
+            "dem_notices": json.dumps(grid.notices), "vertical_datum": grid.source.vertical_datum,
+            "dem_products": json.dumps(grid.source.products), "elevation_unit": grid.source.elevation_unit,
+            "elevation_min_m": min(min(row) for row in grid.elevations),
+            "elevation_max_m": max(max(row) for row in grid.elevations),
+            "dem_attribution": "https://github.com/tilezen/joerd/blob/master/docs/attribution.md" if grid.provider == "mapzen_terrarium" else grid.source.description,
             "dem_accessed_utc": datetime.now(timezone.utc).isoformat()}
 
 
@@ -183,7 +200,7 @@ def create_site(context, area, grid, asset=None, pack=True, name=""):
                   "origin_elevation_m": 0.0, "vertical_datum": "Source DEM datum varies; no vertical datum conversion",
                   "width_m": area.width_m, "height_m": area.height_m, "geographic_bounds": list(area.bounds),
                   "scale_error_estimate": area.scale_error, "terrain_revision": 1, "imagery_revision": 1 if asset else 0,
-                  "imagery_visible": True, "references_visible": True, **dem_metadata(grid)}
+                  "imagery_visible": True, "references_visible": True, **dem_metadata(grid, area)}
         for key, value in values.items():
             site[key] = value
         if asset:
@@ -194,7 +211,7 @@ def create_site(context, area, grid, asset=None, pack=True, name=""):
         role_collection(site, "DEVELOPMENT", "Development")
         obj = bpy.data.objects.new("DEM Terrain", mesh)
         tagged_object(obj, site, "TERRAIN")
-        obj["elevations_m"] = "Source DEM meters; boundary elevations bilinearly interpolated"
+        obj["elevations_m"] = "Source meters; " + ("bilinearly resampled mesh" if grid.resampled else "provider grid values")
         obj["terrain_revision"] = 1
         terrain_collection.objects.link(obj)
         origin = bpy.data.objects.new("Geographic origin · X east / Y north", None)
@@ -259,29 +276,35 @@ def replace_imagery(site, asset, pack=True):
             bpy.data.meshes.remove(replacement)
         discard_imagery(material, image)
         raise
+    if original_mesh.users == 0:
+        bpy.data.meshes.remove(original_mesh)
 
 
 def replace_terrain(site, grid):
     obj = terrain_for_site(site)
     if obj.mode != "OBJECT":
         raise ValueError("Leave Edit Mode before updating site data")
-    replacement = new_mesh(grid, area_for_site(site))
+    area = area_for_site(site)
+    replacement = new_mesh(grid, area)
     original = obj.data
     try:
         for material in original.materials:
             replacement.materials.append(material)
         if site.get("imagery_asset"):
-            set_uv(replacement, area_for_site(site), stored_asset(site))
-        values = dem_metadata(grid)
+            set_uv(replacement, area, stored_asset(site))
+        values = dem_metadata(grid, area)
         obj.data = replacement
         upgrade_site(site, obj)
         for key, value in values.items():
             site[key] = value
         site["terrain_revision"] = site.get("terrain_revision", 0) + 1
         obj["terrain_revision"] = site["terrain_revision"]
+        obj["elevations_m"] = "Source meters; " + ("bilinearly resampled mesh" if grid.resampled else "provider grid values")
         obj.update_tag()
     except Exception:
         obj.data = original
         if replacement.users == 0:
             bpy.data.meshes.remove(replacement)
         raise
+    if original.users == 0:
+        bpy.data.meshes.remove(original)
