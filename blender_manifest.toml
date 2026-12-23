@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blendlocation"
-version = "0.5.0"
+version = "0.6.0"
 name = "BlendLocation"
 tagline = "Create geographic sites with aerial terrain and measurements"
 maintainer = "Coasterpete"
@@ -14,4 +14,4 @@ network = "Search places and download terrain, imagery and map previews"
 files = "Read local DEMs and imagery and cache geographic data"
 
 [build]
-paths = ["__init__.py", "geo.py", "terrarium.py", "providers.py", "dem_base.py", "dem_http.py", "usgs.py", "terrain.py", "terrain_buffers.py", "terrain_access.py", "operators.py", "ui.py", "picker.py", "preview.py", "map_math.py", "map_imagery.py", "geocoding.py", "imagery.py", "acquisition.py", "sites.py", "site_tools.py", "fixtures/hill.png", "LICENSE", "README.md", "ROADMAP.md", "docs/IMPLEMENTATION_0.3.0.md", "docs/TERRAIN_M1_0.4.0.md", "docs/TERRAIN_M2_0.4.0.md", "docs/PREVIEW_PERFORMANCE_0.4.md", "docs/MANUAL_TESTING.md", "docs/GEOGRAPHIC_PROVIDERS.md", "docs/RELEASE_VALIDATION_0.4.0.md", "docs/TERRAIN_M3_0.5.0.md"]
+paths = ["__init__.py", "geo.py", "terrarium.py", "providers.py", "dem_base.py", "dem_http.py", "usgs.py", "terrain.py", "terrain_buffers.py", "terrain_access.py", "operators.py", "ui.py", "picker.py", "preview.py", "map_math.py", "map_imagery.py", "geocoding.py", "imagery.py", "imagery_catalog.py", "imagery_history.py", "imagery_mosaic.py", "imagery_raster.py", "imagery_sources.py", "osip_archive.py", "acquisition.py", "sites.py", "site_tools.py", "fixtures/hill.png", "LICENSE", "README.md", "ROADMAP.md", "docs/IMPLEMENTATION_0.3.0.md", "docs/TERRAIN_M1_0.4.0.md", "docs/TERRAIN_M2_0.4.0.md", "docs/PREVIEW_PERFORMANCE_0.4.md", "docs/MANUAL_TESTING.md", "docs/GEOGRAPHIC_PROVIDERS.md", "docs/RELEASE_VALIDATION_0.4.0.md", "docs/TERRAIN_M3_0.5.0.md", "docs/QUALIFICATION_0.5.0.md", "docs/IMAGERY_M1_0.6.0.md"]

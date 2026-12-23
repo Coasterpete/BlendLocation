@@ -17,12 +17,31 @@ from .geo import geographic_to_mercator
 from .map_imagery import NAIP_URL, ImageryUnavailable, _write_atomic, cache_root
 from .terrarium import PNG_SIGNATURE, decode_png
 
-USER_AGENT = "BlendLocation/0.3.0 (+https://github.com/Coasterpete/BlendLocation)"
+USER_AGENT = "BlendLocation/0.6.0 (+https://github.com/Coasterpete/BlendLocation)"
 OHIO_URL = "https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer"
 TILE_SIZE = 1024
 MAX_BYTES = 12_000_000
 MAX_DIMENSION = 8192
 QUALITY = {"DRAFT": 4.0, "STANDARD": 2.0, "HIGH": 1.0, "VERY_HIGH": 0.5}
+
+
+@dataclass(frozen=True)
+class Permissions:
+    preview: bool = False
+    cache: bool = False
+    pack: bool = False
+    export: bool = False
+
+    def require(self, *actions):
+        for action in actions:
+            if not getattr(self, action):
+                raise ValueError(f"Imagery provider does not permit {action}")
+
+
+def require_asset(asset, *actions):
+    # Legacy saved assets predate per-asset permissions.
+    if "permissions" in asset.metadata:
+        Permissions(**asset.metadata["permissions"]).require(*actions)
 
 
 class Cancelled(RuntimeError):
@@ -134,6 +153,11 @@ def place_tile(pixels, mosaic_width, tile, data):
 
 
 class SiteImageryProvider(ABC):
+    permissions = Permissions()
+
+    def discover(self, area, stop=None, progress=lambda done, total: None):
+        raise ImageryUnavailable("Provider does not expose acquisition discovery")
+
     id = ""
     attribution = ""
 
@@ -143,6 +167,13 @@ class SiteImageryProvider(ABC):
 
 
 class ArcGISImageryProvider(SiteImageryProvider):
+    permissions = Permissions(preview=True, cache=True, pack=True)
+    mosaic_rule = None
+
+    def discover(self, area, stop=None, progress=lambda done, total: None):
+        from .imagery_history import discover
+        return discover(self, area, stop, progress)
+
     endpoint = ""
     rendering_rule = None
     where = "1=1"
@@ -197,6 +228,8 @@ class ArcGISImageryProvider(SiteImageryProvider):
         params = {"bbox": ",".join(f"{value:.12f}" for value in tile.bounds), "bboxSR": 4326, "imageSR": 4326,
                   "size": f"{tile.width},{tile.height}", "format": "png32", "transparent": "true",
                   "adjustAspectRatio": "false", "interpolation": "RSP_BilinearInterpolation", "f": "json"}
+        if self.mosaic_rule:
+            params["mosaicRule"] = json.dumps(self.mosaic_rule, sort_keys=True)
         if self.rendering_rule:
             params["renderingRule"] = json.dumps(self.rendering_rule)
         key = hashlib.sha256((self.endpoint + urlencode(params)).encode()).hexdigest()
@@ -257,6 +290,7 @@ class ArcGISImageryProvider(SiteImageryProvider):
         return data, metadata
 
     def fetch(self, area, plan, progress=lambda done, total: None, stop=None, refresh=False):
+        self.permissions.require("cache")
         pixels = bytearray(plan.width * plan.height * 4)
         covered, acquisitions, catalog_items = 0, [], []
         progress(0, len(plan.tiles))
@@ -277,6 +311,7 @@ class ArcGISImageryProvider(SiteImageryProvider):
         path = self.root / "mosaics" / f"{digest}.png"
         _write_atomic(path, data)
         metadata = {"provider": self.id, "attribution": self.attribution, "source_url": self.endpoint,
+                    "permissions": vars(self.permissions),
                     "acquisition_fields": acquisitions, "catalog_items": sorted(set(catalog_items)),
                     "accessed_utc": datetime.now(timezone.utc).isoformat(),
                     "coverage_fraction": covered / (plan.width * plan.height), "meters_per_pixel": plan.meters_per_pixel,
@@ -304,6 +339,7 @@ class OhioSiteImagery(ArcGISImageryProvider):
 
 
 class FixtureImagery(SiteImageryProvider):
+    permissions = Permissions(True, True, True, True)
     id = "FIXTURE"
     attribution = "Synthetic geographic quadrants; north red/green, south blue/yellow"
 
@@ -322,7 +358,8 @@ class FixtureImagery(SiteImageryProvider):
         _write_atomic(path, encode_rgba(width, height, pixels))
         progress(1, 1)
         return RasterAsset(path, width, height, area.bounds,
-                           metadata={"provider": self.id, "attribution": self.attribution, "coverage_fraction": 1.0})
+                           metadata={"provider": self.id, "permissions": vars(self.permissions),
+                                     "attribution": self.attribution, "coverage_fraction": 1.0})
 
 
 def local_raster(path, crs="EPSG:4326", world_path=None, max_megapixels=16):
@@ -349,7 +386,8 @@ def local_raster(path, crs="EPSG:4326", world_path=None, max_megapixels=16):
     west, north = center_x - pixel_x / 2, center_y - pixel_y / 2
     bounds = (west, north + height * pixel_y, west + width * pixel_x, north)
     return RasterAsset(path.resolve(), width, height, bounds, crs,
-                       {"provider": "LOCAL", "attribution": "User-supplied georeferenced PNG",
+                       {"provider": "LOCAL", "permissions": vars(Permissions(True, False, True, False)),
+                        "attribution": "User-supplied georeferenced PNG",
                         "world_file": str(world.resolve()), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
 
 

@@ -4,6 +4,7 @@ from contextlib import closing
 import time
 
 from .imagery import QUALITY, SITE_PROVIDERS, check_cancel, local_raster, plan_imagery
+from .imagery_mosaic import fetch_selected
 from .providers import provider_from_options
 from .terrain import DEFAULT_CHUNK_CELLS, DEFAULT_SITE_MEMORY_MB, DEFAULT_SITE_VERTICES, TerrainLimits, plan_terrain, resample_grid
 from .terrain_buffers import TerrainSpool
@@ -29,8 +30,8 @@ def acquire(area, options, mode="IMPORT", progress=lambda fraction, message: Non
     grid, asset = None, None
     cache = Path(options["cache_dir"])
     wants_terrain = mode in {"IMPORT", "TERRAIN"}
-    wants_imagery = mode in {"IMPORT", "IMAGERY"} and options["imagery_provider"] != "NONE"
-    if mode == "IMAGERY" and not wants_imagery:
+    wants_imagery = mode in {"IMPORT", "IMAGERY", "PREVIEW"} and options["imagery_provider"] != "NONE"
+    if mode in {"IMAGERY", "PREVIEW"} and not wants_imagery:
         raise ValueError("Choose an imagery provider before updating imagery")
     stages, completed = int(wants_terrain) + int(wants_imagery), 0
 
@@ -72,10 +73,26 @@ def acquire(area, options, mode="IMPORT", progress=lambda fraction, message: Non
             if not asset.covers(area):
                 raise ValueError("Local imagery does not cover the complete site footprint")
         else:
-            plan = plan_imagery(area, QUALITY[options["imagery_quality"]], options["max_megapixels"], options["max_requests"])
+            scale = QUALITY[options["imagery_quality"]]
+            if mode == "PREVIEW":
+                scale = min(100, max(scale, max(area.width_m, area.height_m) / 512))
+            plan = plan_imagery(area, scale, options["max_megapixels"], options["max_requests"])
             provider = SITE_PROVIDERS[options["imagery_provider"]](cache / "site_imagery" / options["imagery_provider"].lower())
             try:
-                asset = provider.fetch(area, plan, stage_progress("Imagery tiles"), stop, options["refresh_imagery"])
+                if mode == "PREVIEW":
+                    provider.permissions.require("preview")
+                elif options.get("pack_imagery", True):
+                    provider.permissions.require("pack")
+                provider.permissions.require("cache")
+                selection = options.get("selection")
+                if selection:
+                    catalog = options.get("catalog")
+                    if catalog is None:
+                        catalog = provider.discover(area, stop, stage_progress("Discovering acquisitions"))
+                    asset = fetch_selected(provider, catalog, selection, area, plan, options["max_requests"],
+                                           stage_progress("Imagery"), stop, options["refresh_imagery"])
+                else:
+                    asset = provider.fetch(area, plan, stage_progress("Imagery tiles"), stop, options["refresh_imagery"])
             except (RuntimeError, ValueError, OSError) as exc:
                 check_cancel(stop)
                 raise ValueError(f"{options['imagery_provider']} imagery acquisition failed: {exc}. "

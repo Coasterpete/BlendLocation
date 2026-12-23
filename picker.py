@@ -100,6 +100,10 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        self.initial_imagery = {key: getattr(settings, key) for key in (
+            "imagery_provider", "imagery_quality", "acquisition_mode", "acquisition_year", "acquisition_date",
+            "acquisition_from", "acquisition_to", "max_megapixels", "max_requests", "pack_imagery",
+            "refresh_imagery", "local_image", "local_crs", "cache_dir", "imagery_target")}
         state = context.window_manager.blendlocation_picker
         state.latitude, state.longitude = area.latitude, area.longitude
         state.width_m, state.height_m = area.width_m, area.height_m
@@ -298,6 +302,10 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
             settings.latitude, settings.longitude = selected.latitude, selected.longitude
             scale = 1000 if settings.unit == "KM" else 1
             settings.width, settings.height = selected.width_m / scale, selected.height_m / scale
+            settings.imagery_target = "LOCATION"
+        elif hasattr(self, "initial_imagery"):
+            for key, value in self.initial_imagery.items():
+                setattr(self.scene.blendlocation, key, value)
         self.preview.close()
         self.search.close()
         self._closed = True

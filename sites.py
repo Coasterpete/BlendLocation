@@ -11,6 +11,7 @@ import uuid
 import bpy
 
 from .geo import Area
+from .imagery import require_asset
 from .terrain import MAX_SINGLE_MESH_VERTICES, mesh_data
 from .terrain_buffers import seam_indices, topology
 
@@ -123,10 +124,13 @@ def set_uv(mesh, area, asset):
 
 
 def prepare_imagery(asset, pack=True):
+    if pack:
+        require_asset(asset, "pack")
     image, material = None, None
     try:
         image = bpy.data.images.load(str(asset.path), check_existing=False)
-        image.name = "BlendLocation aerial"
+        dates = sorted({c["acquisition"] for c in asset.metadata.get("contributions", []) if c["pixels"]})
+        image.name = "BlendLocation aerial" + (" · " + ", ".join(dates) if dates else "")
         image.colorspace_settings.name = "sRGB"
         if pack:
             image.pack()
@@ -490,6 +494,11 @@ class SiteTransaction:
         if any(obj.mode != "OBJECT" for obj in self.originals):
             raise ValueError("Leave Edit Mode before updating site data")
         self.snapshot = {obj: obj.data for obj in self.originals}
+        self.swaps = {}
+        self.same_mapping = False
+        if mode == "IMAGERY" and asset and asset.metadata.get("datasets") and target.get("imagery_asset"):
+            prior = stored_asset(target)
+            self.same_mapping = prior.crs == asset.crs and prior.bounds == asset.bounds
         self.revisions = self._revisions()
         self.chunks = list(spool.plan.chunks()) if spool is not None else [None] * len(self.originals)
         self.matches = self._match() if spool is not None else dict(enumerate(self.originals))
@@ -573,7 +582,16 @@ class SiteTransaction:
     def _stage_mesh(self, index):
         original = self.matches.get(index)
         if self.mode == "IMAGERY":
-            mesh = self.snapshot[original].copy()
+            source = self.snapshot[original]
+            # Only replace a generated material on a private, already mapped
+            # mesh. Journal the slot at publication so cancellation needs no UV edits.
+            if self.same_mapping and source.users == 1 and source.uv_layers.get(UV_NAME):
+                for slot, material in enumerate(source.materials):
+                    if material and material.get("blendlocation_imagery"):
+                        self.swaps[index] = (slot, material)
+                        self.meshes.append(None)
+                        return
+            mesh = source.copy()
             self.meshes.append(mesh)
             _set_imagery_mesh(mesh, self.area, self.asset, self.material)
             return
@@ -657,7 +675,14 @@ class SiteTransaction:
             new_objects = iter(self.new_objects)
             for index, mesh in enumerate(self.meshes):
                 obj = self.matches.get(index)
-                if obj is not None:
+                if index in self.swaps:
+                    slot, previous = self.swaps[index]
+                    materials = obj.data.materials
+                    if materials[slot] != previous:
+                        raise ValueError("Imagery material changed while preparing the update")
+                    journal.callback(materials.__setitem__, slot, previous)
+                    materials[slot] = self.material
+                elif obj is not None:
                     journal.callback(setattr, obj, "data", obj.data)
                     obj.data = mesh
                 else:
@@ -689,12 +714,15 @@ class SiteTransaction:
         started = perf_counter()
         self.finished = True
         retired = {mesh for mesh in self.snapshot.values() if mesh.users == 0}
-        if retired:
+        if retired or self.swaps:
+            materials = {material for mesh in retired for material in mesh.materials}
+            materials.update(previous for slot, previous in self.swaps.values())
             retired_imagery = {material: material.node_tree.nodes["BlendLocation imagery"].image
-                               for mesh in retired for material in mesh.materials
+                               for material in materials
                                if material and material.get("blendlocation_imagery") and material.node_tree
                                and "BlendLocation imagery" in material.node_tree.nodes}
-            bpy.data.batch_remove(ids=retired)
+            if retired:
+                bpy.data.batch_remove(ids=retired)
             for material, image in retired_imagery.items():
                 discard_imagery(material, image)
         _stage_time(self.metrics, "retire", started)
@@ -731,7 +759,7 @@ class SiteTransaction:
                 self.watching = False
             if self.finished:
                 return
-            ids = set(self.new_objects + self.archived + self.meshes)
+            ids = set(self.new_objects + self.archived + self.meshes) - {None}
             if self.mode == "IMPORT" and self.site is not None:
                 ids.update(self.site.all_objects)
                 ids.update(self.site.children_recursive)

@@ -1,14 +1,14 @@
-# BlendLocation 0.5.0 — Terrain M3
+# BlendLocation 0.6.0 development · Imagery M1
 
 BlendLocation is a GPL-3.0 extension for Blender **5.2.2+** that creates editable geographic sites: real elevation terrain, geographically aligned aerial materials, persistent site metadata, boundaries, measurements and contour lines. No paid mapping account is required. Mapzen needs no additional Python packages; native GeoTIFF sources require optional Rasterio and pyproj dependencies matching Blender's Python.
 
 ## Install and create a site
 
-1. In Blender, use **Preferences → Get Extensions → Install from Disk** and choose `dist/blendlocation-0.5.0.zip`.
+1. In Blender, use **Preferences → Get Extensions → Install from Disk** and choose `dist/blendlocation-0.6.0.zip`.
 2. Open **3D View → N sidebar → BlendLocation**. Use a scene with **Unit Scale = 1**; one Blender unit represents one meter.
 3. In **Location**, open **Add Location**. Search for a place, street address, or coordinates with **Search**, then click a result to move the map and rectangle there while keeping its width and height. Draw a rectangle, move it by dragging inside, resize its corners, pan with middle/right drag, and zoom with the mouse wheel. OSM street maps and USGS aerial previews remain available. Numerical latitude, longitude, width and height are also supported.
 4. In **Terrain**, choose Mapzen, USGS 3DEP, or a local DEM GeoTIFF and a sampling setting. For USGS, set up the optional raster dependencies and use **Check Native DEM Availability**. New scenes start with **DEM only**. Select USGS NAIP Plus, Ohio OSIP or a local georeferenced PNG explicitly to add imagery during import or later. Texture quality and terrain sampling are independent. Explicit imagery failures leave the site unchanged.
-5. Use **Check Selection Coverage** for an online catalog check. Selection estimates show texture dimensions, bounded export count, effective pixel size and approximate working memory. Coverage intersection does not guarantee imagery at every pixel; alpha coverage is measured during import.
+5. In **Imagery** or the open picker, choose **Refresh Available Imagery**. Keep **Service mosaic** for the original provider behavior, or pick **Latest available**, **Year**, **Exact date** or an inclusive **Date range**. Check footprint coverage, native and delivered resolution and transfer estimates before using **Preview Selected Imagery**. For independent replacement choose **Active Site** and **Import / Replace Site Imagery**. [M1 guide and Thunder Ridge measurements](docs/IMAGERY_M1_0.6.0.md)
 6. In the picker, **Confirm** copies the footprint into Location; **Import Site** confirms and creates terrain and imagery together. **Cancel / Esc** discards the picker footprint. **Create Geographic Site** also works directly from numerical input.
 7. Switch the viewport to **Material Preview** or **Rendered** to see the aerial material on the actual terrain. Solid viewport mode does not show image textures.
 
@@ -60,7 +60,9 @@ Uses the existing [USGS NAIP Plus ImageServer](https://imagery.nationalmap.gov/a
 
 ### Ohio Statewide Imagery Program
 
-The additional provider uses the verified public [Ohio OSIP most-current ImageServer](https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer), documented by the [State of Ohio](https://das.ohio.gov/technology-and-strategy/ogrip/projects/osip). The [service's usage information](https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer/info/iteminfo) permits public use at the user's own risk, with imagery provided as is. Coverage is Ohio; source dates/resolutions vary. Catalog source names are retained; this service does not expose a dedicated acquisition-date field used by this implementation. Server-side reprojection supplies WGS84 imagery, so its native Ohio State Plane CRS is not treated as Blender coordinates.
+The service mosaic uses the verified public [Ohio OSIP most-current ImageServer](https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer), documented by the [State of Ohio](https://das.ohio.gov/technology-and-strategy/ogrip/projects/osip). The [service's usage information](https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer/info/iteminfo) permits public use at the user's own risk, with imagery provided as is. Coverage is Ohio; source dates/resolutions vary. Catalog source names are retained; this service does not expose a dedicated acquisition-date field used by this implementation. Server-side reprojection supplies WGS84 imagery, so its native Ohio State Plane CRS is not treated as Blender coordinates.
+
+Historical discovery joins state tile indexes, ground-condition XML and identifiable service rasters. Dates are discovered per footprint. County projects can overlap. The newest acquisition takes priority in overlaps and partial selections leave gaps. Older ZIP archives require optional geospatial wheels and can be large even for previews. An over-budget selection fails before transferring pixels. Keep **Pack imagery into .blend** enabled to reopen offline. The local M1 demonstration and development ZIP are in `dist/m1-060`.
 
 ### Local georeferenced imagery
 
@@ -99,9 +101,9 @@ Blender coordinates are X east, Y north, Z source elevation in meters. WGS84 ell
 
 Sites must fit within ±85.0511° latitude, avoid the antimeridian and measure 50–100,000 m along each axis. Mapzen imports include source pixels just outside the selected bounds, then bilinearly resample onto the requested mesh lattice. The mesh respects the exact selected footprint instead of shrinking to interior source pixel centers. Support rasters default to a 4-million-sample limit, separately from output mesh limits. Budget errors do not automatically lower the zoom or mesh density. Source pixels are not a guarantee of underlying DEM resolution.
 
-Texture quality requests 4, 2, 1 or 0.5 m/pixel independently of mesh density. Every online image export is at most 1024 × 1024; a site uses at most 64 exports, at most 8192 pixels along either axis, and 1–32 megapixels (16 MP default). The planner reduces quality to fit these limits and reports the resulting resolution. Each export also needs catalog/metadata/image HTTP requests. Acquisition is sequential (one request at a time), retries transient errors at most twice, and bounds imagery responses to 12 MB and metadata to 1 MB. Memory estimates include raster and Blender-image working space but exclude other scene data. No LOD system is required.
+Texture quality requests 4, 2, 1 or 0.5 m/pixel independently of mesh density. Every online image export is at most 1024 × 1024; a site uses at most 64 exports, at most 8192 pixels along either axis, and 1–32 megapixels (16 MP default). The planner reduces quality to fit these limits and reports the resulting resolution. Each export also needs catalog/metadata/image HTTP requests. ArcGIS pixel acquisition is sequential and retries transient errors at most twice. Imagery responses are bounded to 12 MB and metadata responses to 1 MB. OSIP history uses up to three concurrent metadata reads and charges archive data ranges against the selected image request limit. Memory estimates include raster and Blender-image working space but exclude other scene data. No LOD system is required.
 
-Validated imagery tiles are cached for 30 days; **Bypass imagery cache** forces reacquisition. Cache entries include hashes and source metadata. Truncated/corrupt entries are redownloaded; atomic writes preserve prior valid files and remove failed temporary writes. Completed tiles survive cancellation or a later tile failure. Assembled mosaics have content-addressed names and JSON georeferencing sidecars. Missing coverage fails when the whole site is empty; partial imagery retains transparent gaps over a neutral material and reports the covered pixel fraction.
+Validated ArcGIS imagery tiles are cached for 30 days; **Bypass imagery cache** forces reacquisition. Cache entries include hashes and source metadata. Truncated/corrupt entries are redownloaded; atomic writes preserve prior valid files and remove failed temporary writes. Completed tiles survive cancellation or a later tile failure. Assembled mosaics have content-addressed names and JSON georeferencing sidecars. Missing coverage fails when the whole site is empty; partial imagery retains transparent gaps over a neutral material and reports the covered pixel fraction.
 
 The configurable cache defaults to `%LOCALAPPDATA%/BlendLocation` on Windows, or `$XDG_CACHE_HOME/BlendLocation` / `~/.cache/BlendLocation` elsewhere. DEM, picker previews and site imagery use separate subdirectories. Network-disabled Blender sessions support local imagery, DEM-only offline fixtures and synthetic imagery. An online source currently requires Blender online access even if some tiles are cached.
 
@@ -114,7 +116,7 @@ The configurable cache defaults to `%LOCALAPPDATA%/BlendLocation` on Windows, or
 - `sites.py`: Blender collection organization, metadata/schema, UUID/revisions, transactional mesh/material preparation and replacement.
 - `picker.py`, `map_math.py`, `map_imagery.py`: preserved native map picker and separate visible-map providers. `ui.py`: Location, Terrain, Imagery and Site sections.
 
-Run with Python 3.11+ and Blender 5.2.2 or newer. For an exact Blender version, pass `--blender PATH`. See the [Terrain M3 report](docs/TERRAIN_M3_0.5.0.md) for the current qualification.
+Run with Python 3.11+ and Blender 5.2.2 or newer. For an exact Blender version, pass `--blender PATH`. See [Imagery M1](docs/IMAGERY_M1_0.6.0.md) and the [0.5.0 qualification](docs/QUALIFICATION_0.5.0.md).
 
 ```sh
 python -m unittest discover -s tests -v

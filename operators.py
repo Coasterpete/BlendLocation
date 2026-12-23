@@ -7,13 +7,15 @@ from time import monotonic
 from urllib.parse import urlencode
 
 import bpy
+import bpy.utils.previews
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
 from .acquisition import acquire, terrain_preflight
 from .geo import Area
-from .imagery import Cancelled, SITE_PROVIDERS, check_cancel
+from .imagery import Cancelled, SITE_PROVIDERS, check_cancel, require_asset
+from .imagery_catalog import Selection
 from .map_imagery import cache_root
 from . import sites
 from .site_tools import FEET_PER_METER, distance_measurements, polygon_measurements
@@ -23,6 +25,48 @@ from .terrain import (SAMPLING_ITEMS, DEFAULT_SAMPLING_M, DEFAULT_SITE_VERTICES,
 from .providers import provider_from_options
 
 ACTIVE_JOB = None
+CATALOG = PREVIEWS = PREVIEW_KEY = None
+PREVIEW_STATUS = ""
+
+
+def imagery_area(context):
+    from . import picker
+    if picker.ACTIVE_PICKER is not None:
+        return picker.ACTIVE_PICKER._area()
+    settings = context.scene.blendlocation
+    site = sites.active_site(context)
+    if site and settings.imagery_target == "SITE":
+        return sites.area_for_site(site)
+    return settings_area(settings)
+
+
+def current_catalog(settings, area):
+    if CATALOG and CATALOG.provider == settings.imagery_provider and CATALOG.bounds == area.bounds:
+        return CATALOG
+
+
+def selection(settings):
+    if settings.imagery_provider in {"USGS", "OHIO"} and settings.acquisition_mode != "CURRENT":
+        return Selection(settings.acquisition_mode, settings.acquisition_year, settings.acquisition_date,
+                         settings.acquisition_from, settings.acquisition_to)
+
+
+def _available(settings, context, text, years):
+    try:
+        catalog = current_catalog(settings, imagery_area(context))
+        if catalog:
+            values = catalog.years if years else catalog.days
+            return values if text in values else [d for d in values if text in d]
+    except (AttributeError, ValueError):
+        pass
+    return []
+
+
+def _clear_imagery():
+    global PREVIEWS, CATALOG, PREVIEW_KEY
+    if PREVIEWS is not None:
+        bpy.utils.previews.remove(PREVIEWS)
+    PREVIEWS = CATALOG = PREVIEW_KEY = None
 
 
 def site_poll(self, collection):
@@ -69,6 +113,22 @@ class BlendLocationSettings(bpy.types.PropertyGroup):
         ("OHIO", "Ohio OSIP", "Public State of Ohio orthophotography", 2),
         ("LOCAL", "Local georeferenced PNG", "North-up PNG and world file", 3),
         ("FIXTURE", "Offline quadrants", "Synthetic alignment test", 4)], default="NONE")
+    imagery_target: EnumProperty(name="Footprint", items=[
+        ("SITE", "Active Site", "Stored site bounds for replacement"),
+        ("LOCATION", "Location", "Current location for a new site")])
+    acquisition_mode: EnumProperty(name="Acquisition", items=[
+        ("CURRENT", "Service mosaic", "Provider default composite. Dates may vary"),
+        ("LATEST", "Latest available", "Newest indexed acquisitions first within this footprint"),
+        ("YEAR", "Year", "Use only imagery acquired in the chosen year"),
+        ("DATE", "Exact date", "Only single-day acquisitions with an authoritative day"),
+        ("RANGE", "Date range", "Use only acquisitions fully within these inclusive dates")])
+    acquisition_year: StringProperty(name="Acquisition year", maxlen=4,
+        search=lambda self, context, text: _available(self, context, text, True), search_options=set())
+    acquisition_date: StringProperty(name="Acquisition date", maxlen=10,
+        search=lambda self, context, text: _available(self, context, text, False), search_options=set())
+    acquisition_from: StringProperty(name="From", maxlen=10, description="Inclusive YYYY, YYYY-MM or YYYY-MM-DD")
+    acquisition_to: StringProperty(name="Through", maxlen=10, description="Inclusive YYYY, YYYY-MM or YYYY-MM-DD")
+    imagery_advanced: BoolProperty(name="Advanced imagery settings")
     imagery_quality: EnumProperty(name="Texture quality", items=[
         ("DRAFT", "Draft · 4 m/px", ""), ("STANDARD", "Standard · 2 m/px", ""),
         ("HIGH", "High · 1 m/px", ""), ("VERY_HIGH", "Very high · 0.5 m/px", "Source and resource limits apply")], default="STANDARD")
@@ -116,6 +176,7 @@ def options_from_settings(settings):
                 bpy.path.abspath(path.strip()) for path in settings.local_dem.split("|") if path.strip()),
             "dem_vertical_datum": settings.dem_vertical_datum,
             "dem_elevation_unit": "" if settings.dem_elevation_unit == "AUTO" else settings.dem_elevation_unit,
+            "selection": selection(settings),
             "imagery_provider": settings.imagery_provider, "imagery_quality": settings.imagery_quality,
             "max_megapixels": settings.max_megapixels, "max_requests": settings.max_requests,
             "refresh_imagery": settings.refresh_imagery, "pack_imagery": settings.pack_imagery,
@@ -162,6 +223,10 @@ def _worker(results, area, options, mode, stop):
         if mode == "DEM_COVERAGE":
             results.send("progress", (.02, "Checking USGS coverage, native metadata and NoData…"))
             result = provider_from_options(options).check_coverage(area, stop)
+        elif mode == "DISCOVER":
+            provider = SITE_PROVIDERS[options["imagery_provider"]]()
+            result = provider.discover(area, stop, lambda i, n: results.send(
+                "progress", (i / max(n, 1), f"Checking acquisitions {i}/{n}")))
         elif mode == "COVERAGE":
             provider = SITE_PROVIDERS[options["imagery_provider"]](Path(options["cache_dir"]) / "site_imagery" / options["imagery_provider"].lower())
             query = urlencode({"where": provider.where, "geometry": ",".join(map(str, area.bounds)), "inSR": 4326,
@@ -190,7 +255,9 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
     mode: EnumProperty(items=[("IMPORT", "Create site", ""), ("TERRAIN", "Update terrain", ""),
                               ("IMAGERY", "Update imagery", ""), ("COVERAGE", "Check coverage", ""),
-                              ("DEM_COVERAGE", "Check native DEM availability", "")], default="IMPORT")
+                              ("DEM_COVERAGE", "Check native DEM availability", ""),
+                              ("DISCOVER", "Refresh available imagery", ""),
+                              ("PREVIEW", "Preview selected imagery", "")], default="IMPORT")
 
     @classmethod
     def poll(cls, context):
@@ -201,13 +268,19 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         self.target = sites.active_site(context) if self.mode in {"TERRAIN", "IMAGERY", "DEM_COVERAGE"} else None
         if self.mode in {"TERRAIN", "IMAGERY"} and self.target is None:
             raise ValueError("Select an existing BlendLocation site")
-        self.area = sites.area_for_site(self.target) if self.target else settings_area(settings)
+        if self.mode in {"DISCOVER", "PREVIEW"}:
+            self.area = imagery_area(context)
+        else:
+            self.area = sites.area_for_site(self.target) if self.target else settings_area(settings)
         self.area.validate()
         if abs(context.scene.unit_settings.scale_length - 1) > 1e-6:
             raise ValueError("BlendLocation uses 1 Blender unit = 1 meter; set Scene Units > Unit Scale to 1")
         if self.target and not sites.terrain_objects(self.target):
             raise ValueError("Site has no tagged terrain mesh")
         self.acquisition_options = options_from_settings(settings)
+        if self.mode in {"IMAGERY", "IMPORT", "PREVIEW"} and self.acquisition_options["selection"]:
+            self.acquisition_options["selection"].bounds()
+            self.acquisition_options["catalog"] = current_catalog(settings, self.area)
         if self.mode in {"IMPORT", "TERRAIN"}:
             terrain_preflight(self.area, self.acquisition_options, streaming=True)
         if self.mode == "TERRAIN" and self.target.get("imagery_asset"):
@@ -215,8 +288,8 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         if self.mode == "DEM_COVERAGE" and settings.provider != "USGS":
             raise ValueError("Native DEM availability checks apply to USGS 3DEP")
         network = ((self.mode in {"IMPORT", "TERRAIN", "DEM_COVERAGE"} and settings.provider in {"MAPZEN", "USGS"}) or
-                   (self.mode in {"IMPORT", "IMAGERY", "COVERAGE"} and settings.imagery_provider in {"USGS", "OHIO"}))
-        if self.mode == "COVERAGE" and settings.imagery_provider not in {"USGS", "OHIO"}:
+                   (self.mode in {"IMPORT", "IMAGERY", "COVERAGE", "DISCOVER", "PREVIEW"} and settings.imagery_provider in {"USGS", "OHIO"}))
+        if self.mode in {"COVERAGE", "DISCOVER"} and settings.imagery_provider not in {"USGS", "OHIO"}:
             raise ValueError("Coverage checks apply to USGS and Ohio imagery")
         if network and not bpy.app.online_access:
             raise ValueError("Blender online access is disabled; enable it or use offline sources")
@@ -225,6 +298,29 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         settings.progress, settings.status = 0, "Starting acquisition…"
 
     def _commit(self, context, result):
+        global CATALOG, PREVIEWS, PREVIEW_KEY, PREVIEW_STATUS
+        if self.mode in {"DISCOVER", "PREVIEW"}:
+            settings = self.scene.blendlocation
+            options = self.acquisition_options
+            if (context.scene != self.scene or imagery_area(context).bounds != self.area.bounds or
+                    settings.imagery_provider != options["imagery_provider"] or
+                    selection(settings) != options["selection"]):
+                raise ValueError("Imagery selection changed. Retry for the current footprint")
+            if self.mode == "DISCOVER":
+                _clear_imagery()
+                CATALOG = result
+                summary = f"Datasets {len(result.items)} · acquisition years {len(result.years)}"
+                settings.coverage_status = summary
+                return summary
+            asset = result[1]
+            require_asset(asset, "preview")
+            if PREVIEWS is None:
+                PREVIEWS = bpy.utils.previews.new()
+            PREVIEWS.clear()
+            PREVIEWS.load("selection", str(asset.path), "IMAGE", force_reload=True)
+            PREVIEW_KEY = (self.area.bounds, settings.imagery_provider, selection(settings))
+            PREVIEW_STATUS = f"Preview · {asset.metadata.get('coverage_fraction', 1):.2%} valid pixels"
+            return PREVIEW_STATUS
         if self.mode == "DEM_COVERAGE":
             settings = self.scene.blendlocation
             settings.dem_coverage_status = result.message
@@ -295,6 +391,8 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
                     settings.progress = job.completed / job.steps
                     settings.status = f"Blender commit {job.completed}/{job.steps}"
                     return {"RUNNING_MODAL"}
+                if self.mode == "IMPORT":
+                    settings.imagery_target = "SITE"
                 if job.asset:
                     settings.coverage_status = f"Imagery covers {job.asset.metadata.get('coverage_fraction', 1):.1%} of pixels"
                 notices = job.spool.info[-1] if job.spool else ()
@@ -445,6 +543,8 @@ class BLENDLOCATION_OT_manage_site(SiteOperator, bpy.types.Operator):
                     if not selected.get("blendlocation_role") and selected.name not in destination.objects:
                         destination.objects.link(selected)
             elif self.action == "PACK":
+                if site.get("imagery_asset"):
+                    require_asset(sites.stored_asset(site), "pack")
                 for material in {material for terrain in terrains for material in terrain.data.materials}:
                     if material and material.get("blendlocation_imagery"):
                         for node in material.node_tree.nodes:
@@ -657,6 +757,7 @@ CLASSES = (BlendLocationSettings, BLENDLOCATION_OT_import_terrain, BLENDLOCATION
 
 @bpy.app.handlers.persistent
 def _cancel_job_before_load(_):
+    _clear_imagery()
     if ACTIVE_JOB is not None:
         ACTIVE_JOB.stop.set()
         ACTIVE_JOB._cleanup()

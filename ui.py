@@ -1,10 +1,14 @@
 """Native location, terrain, imagery and site sidebar controls."""
+import textwrap
+
 import bpy
 
 from . import operators, picker, sites
 from .geo import Area
 from .geocoding import ATTRIBUTION
 from .imagery import QUALITY, plan_imagery
+from .imagery_history import estimate
+from .imagery_catalog import orientation
 from .site_tools import ACRE_M2
 from .acquisition import terrain_preflight
 
@@ -24,12 +28,98 @@ def estimates(layout, area, settings):
         layout.label(text=f"{area.width_m:,.0f} × {area.height_m:,.0f} m · {area.width_m * area.height_m / ACRE_M2:,.1f} acres")
         if settings.imagery_provider in {"USGS", "OHIO"}:
             plan = plan_imagery(area, QUALITY[settings.imagery_quality], settings.max_megapixels, settings.max_requests)
-            layout.label(text=f"Texture {plan.width:,} × {plan.height:,} · {len(plan.tiles)} requests")
-            layout.label(text=f"Effective {plan.meters_per_pixel:.2f} m/px · ~{plan.estimated_memory_mb} MB working memory")
+            layout.label(text=f"Texture {plan.width:,} × {plan.height:,} · {len(plan.tiles)} output tiles")
+            layout.label(text=f"Delivered {plan.meters_per_pixel:.3f} m/px")
         if area.scale_error > .001:
             layout.label(text=f"Local scale variation estimate: {area.scale_error:.2%}", icon="ERROR")
     except ValueError as exc:
         layout.label(text=str(exc)[:70], icon="ERROR")
+
+
+def imagery_controls(layout, context, area):
+    settings = context.scene.blendlocation
+    layout.prop(settings, "imagery_provider", text="Provider")
+    provider = settings.imagery_provider
+    if provider == "NONE":
+        return
+    if provider == "LOCAL":
+        layout.prop(settings, "local_image")
+        layout.prop(settings, "local_crs")
+        layout.label(text="North-up RGB/RGBA PNG + world file")
+    if provider in {"OHIO", "USGS"}:
+        acquisition_button(layout, "Refresh Available Imagery", "DISCOVER", "FILE_REFRESH")
+        catalog = operators.current_catalog(settings, area)
+        if catalog is not None:
+            for line in textwrap.wrap(" · ".join(catalog.years) or "No dated coverage", 36):
+                layout.label(text=line)
+            for warning in catalog.warnings:
+                for line in textwrap.wrap(warning, 33):
+                    layout.label(text=line, icon="ERROR")
+        layout.prop(settings, "acquisition_mode", text="Capture")
+        choice = operators.selection(settings)
+        if choice and choice.mode == "YEAR":
+            layout.prop(settings, "acquisition_year", text="Year")
+        elif choice and choice.mode == "DATE":
+            layout.prop(settings, "acquisition_date", text="Date")
+        elif choice and choice.mode == "RANGE":
+            layout.prop(settings, "acquisition_from")
+            layout.prop(settings, "acquisition_to")
+            layout.label(text="YYYY, YYYY-MM or YYYY-MM-DD")
+        layout.prop(settings, "imagery_quality", text="Quality")
+        plan = plan_imagery(area, QUALITY[settings.imagery_quality], settings.max_megapixels, settings.max_requests)
+        panel = layout.box()
+        size = plan.width * plan.height * 3
+        peak = plan.estimated_memory_mb
+        if not choice:
+            panel.label(text="Service mosaic · dates and detail vary")
+            if not picker.ACTIVE_PICKER and (settings.imagery_target == "LOCATION" or not sites.active_site(context)):
+                acquisition_button(panel, "Check Selection Coverage", "COVERAGE", "WORLD")
+        elif catalog is None:
+            panel.label(text="Refresh for dates and native detail")
+            size = None
+        else:
+            try:
+                items = catalog.select(choice)
+                parts = catalog.coverage(items)
+                panel.label(text=f"Available · ~{sum(parts.values()):.2%} of site")
+                regions = catalog.regions(items)
+                for (day, region), share in parts.items():
+                    side = orientation(regions[day, region])
+                    if len(day) > 12:
+                        panel.label(text=day)
+                        day = "Mixed"
+                    panel.label(text=f"{day} · {region}{' ' + side if side else ''} · {share:.3%}")
+                native = sorted({item.native_m for item in items if item.native_m})
+                panel.label(text="Native · " + (", ".join(f"{v:g} m" for v in native) or "Unknown"))
+                requests, size = estimate(items, plan)
+                if any(i.archive for i in items):
+                    peak += 48
+                    panel.label(text="ZIP source · Rasterio required")
+                    panel.label(text="Preview also downloads source tiles")
+                panel.label(text=f"Image requests · {requests} / {settings.max_requests}")
+                if requests > settings.max_requests:
+                    panel.label(text="Over limit · reduce area", icon="ERROR")
+            except (RuntimeError, ValueError) as error:
+                for line in textwrap.wrap(str(error), 32):
+                    panel.label(text=line, icon="INFO")
+                size = None
+        panel.label(text=f"Delivered · {plan.meters_per_pixel:.3f} m/px · {plan.width} × {plan.height}")
+        cost = f"~{size / 1e6:.1f} MB" if size is not None else "Unknown"
+        panel.label(text=f"Download {cost} · RAM ~{peak} MB" if size is not None else "Refresh for cost estimates")
+        acquisition_button(layout, "Preview Selected Imagery", "PREVIEW", "IMAGE_DATA")
+        if operators.PREVIEWS and operators.PREVIEW_KEY == (area.bounds, provider, choice):
+            layout.template_icon(icon_value=operators.PREVIEWS["selection"].icon_id, scale=9)
+            layout.label(text=operators.PREVIEW_STATUS)
+        layout.label(text="Ohio · OGRIP / OSIP" if provider == "OHIO" else "USGS / USDA · NAIP Plus")
+    layout.prop(settings, "pack_imagery")
+    layout.prop(settings, "imagery_advanced", emboss=False,
+                icon="TRIA_DOWN" if settings.imagery_advanced else "TRIA_RIGHT")
+    if settings.imagery_advanced:
+        advanced = layout.column()
+        advanced.prop(settings, "max_megapixels")
+        advanced.prop(settings, "max_requests")
+        advanced.prop(settings, "refresh_imagery")
+        advanced.prop(settings, "cache_dir")
 
 
 class SidebarPanel:
@@ -39,7 +129,7 @@ class SidebarPanel:
 
 
 class BLENDLOCATION_PT_main(SidebarPanel, bpy.types.Panel):
-    bl_label = "BlendLocation 0.5"
+    bl_label = "BlendLocation 0.6"
     bl_idname = "BLENDLOCATION_PT_main"
 
     def draw(self, context):
@@ -67,7 +157,6 @@ class BLENDLOCATION_PT_location(SidebarPanel, bpy.types.Panel):
             row.prop(state, "search_query", text="")
             row.operator("blendlocation.picker_search", text="Search", icon="VIEWZOOM")
             search = picker.ACTIVE_PICKER.search
-            import textwrap
             for line in textwrap.wrap(state.search_status, width=48):
                 box.label(text=line)
             for index, place in enumerate(search.places):
@@ -87,6 +176,10 @@ class BLENDLOCATION_PT_location(SidebarPanel, bpy.types.Panel):
                 box.label(text=line)
             if not picker.ACTIVE_PICKER.loading:
                 box.operator("blendlocation.picker_action", text="Retry Preview", icon="FILE_REFRESH").action = "RETRY"
+            try:
+                imagery_controls(box.box(), context, picker.ACTIVE_PICKER._area())
+            except ValueError as error:
+                box.label(text=str(error), icon="ERROR")
             row = box.row(align=True)
             row.operator("blendlocation.picker_action", text="Confirm", icon="CHECKMARK").action = "CONFIRM"
             row.operator("blendlocation.picker_action", text="Import Site", icon="MESH_GRID").action = "IMPORT"
@@ -102,7 +195,7 @@ class BLENDLOCATION_PT_location(SidebarPanel, bpy.types.Panel):
                 estimates(layout, operators.settings_area(settings), settings)
             except ValueError as exc:
                 layout.label(text=str(exc)[:68], icon="ERROR")
-        acquisition_button(layout, "Create Geographic Site")
+            acquisition_button(layout, "Create Geographic Site")
 
 
 class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
@@ -132,7 +225,6 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
             sx, sy = plan.spacing
             layout.label(text=f"Generated mesh spacing: {sx:.3f} × {sy:.3f} m")
             if settings.provider == "USGS":
-                import textwrap
                 layout.label(text=f"Check footprint: {site.name}" if site else "Check footprint: Location")
                 layout.label(text=f"{area.latitude:.5f}°, {area.longitude:.5f}° · {area.width_m:g} × {area.height_m:g} m")
                 acquisition_button(layout, "Check Native DEM Availability", "DEM_COVERAGE", "WORLD")
@@ -159,7 +251,6 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
             box = layout.box()
             box.alert = True
             # Keep warnings readable in the normal narrow sidebar.
-            import textwrap
             for line in textwrap.wrap(str(exc), width=48):
                 box.label(text=line)
         budgets = layout.column()
@@ -195,7 +286,6 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
                 layout.label(text=f"Stored mesh spacing: {spacing[0]:.3f} × {spacing[1]:.3f} m")
             upstream = site.get("dem_upstream_detail", "")
             if upstream and provider in {"usgs_3dep", "local_geotiff"}:
-                import textwrap
                 for line in textwrap.wrap(upstream, width=48):
                     layout.label(text=line)
             layout.label(text=f"Datum: {site.get('vertical_datum', 'Unknown')}"[:75])
@@ -211,30 +301,45 @@ class BLENDLOCATION_PT_imagery(SidebarPanel, bpy.types.Panel):
     def draw(self, context):
         layout, settings = self.layout, context.scene.blendlocation
         layout.enabled = operators.ACTIVE_JOB is None
-        layout.prop(settings, "imagery_provider")
-        if settings.imagery_provider == "LOCAL":
-            layout.prop(settings, "local_image")
-            layout.prop(settings, "local_crs")
-            layout.label(text="North-up RGB/RGBA PNG + .pgw or .wld")
-        elif settings.imagery_provider in {"USGS", "OHIO"}:
-            layout.prop(settings, "imagery_quality")
-            layout.prop(settings, "max_megapixels")
-            layout.prop(settings, "max_requests")
-            acquisition_button(layout, "Check Selection Coverage", "COVERAGE", "WORLD")
-        layout.label(text=settings.coverage_status[:76])
-        layout.prop(settings, "pack_imagery")
-        layout.prop(settings, "refresh_imagery")
-        layout.prop(settings, "cache_dir")
-        if sites.active_site(context):
-            acquisition_button(layout, "Import / Replace Site Imagery", "IMAGERY", "IMAGE_DATA")
-            site = sites.active_site(context)
-            if site.get("imagery_asset"):
-                manage_button(layout, "Toggle Imagery", "IMAGERY")
-                manage_button(layout, "Pack Site Imagery Now", "PACK")
-                asset = sites.stored_asset(site)
-                layout.label(text=asset.metadata.get("attribution", "Local imagery")[:85])
-                layout.label(text=f"{asset.width:,} × {asset.height:,} pixels · {asset.crs}")
-        layout.label(text="Use Material Preview or Rendered viewport", icon="INFO")
+        if picker.ACTIVE_PICKER is not None:
+            layout.label(text="Use the imagery controls in Add Location")
+            return
+        site = sites.active_site(context)
+        if site:
+            layout.prop(settings, "imagery_target", expand=True)
+        try:
+            imagery_controls(layout, context, operators.imagery_area(context))
+        except ValueError as error:
+            layout.label(text=str(error), icon="ERROR")
+        if settings.imagery_provider != "NONE":
+            if site and settings.imagery_target == "SITE":
+                acquisition_button(layout, "Import / Replace Site Imagery", "IMAGERY", "IMAGE_DATA")
+            else:
+                acquisition_button(layout, "Create Site With Imagery")
+        if site and site.get("imagery_asset"):
+            asset = sites.stored_asset(site)
+            info = layout.box()
+            info.label(text="Active site imagery", icon="IMAGE_DATA")
+            info.label(text=f"{asset.width:,} × {asset.height:,} pixels · {asset.crs}")
+            if asset.metadata.get("native_m"):
+                scales = sorted({f"{v:g} m" for v in asset.metadata["native_m"]})
+                info.label(text="Native · " + ", ".join(scales))
+            if "meters_per_pixel" in asset.metadata:
+                info.label(text=f"Delivered · {asset.metadata['meters_per_pixel']:.3f} m/px")
+            if "coverage_fraction" in asset.metadata:
+                info.label(text=f"Valid pixels · {asset.metadata['coverage_fraction']:.4%}")
+            parts = {}
+            for entry in asset.metadata.get("contributions", []):
+                key = (entry["acquisition"], entry["region"])
+                parts[key] = parts.get(key, 0) + entry["pixels"]
+            for (day, region), pixels in parts.items():
+                for line in textwrap.wrap(f"{day} · {region} · {pixels / (asset.width*asset.height):.3%}", 34):
+                    info.label(text=line)
+            for line in textwrap.wrap(asset.metadata.get("attribution", "Local imagery"), 34):
+                info.label(text=line)
+            manage_button(info, "Toggle Imagery", "IMAGERY")
+            manage_button(info, "Pack Site Imagery Now", "PACK")
+        layout.label(text="View in Material Preview or Rendered", icon="INFO")
 
 
 class BLENDLOCATION_PT_site(SidebarPanel, bpy.types.Panel):
