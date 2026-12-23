@@ -3,7 +3,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
 from time import perf_counter
-from math import ceil, floor, hypot, isfinite
+from math import ceil, floor, fsum, hypot, isfinite, ulp
 from pathlib import Path
 import platform
 import struct
@@ -257,6 +257,65 @@ def inspect_raster(src, product, area, datum_override="", unit_override=""):
     return record, to_native, to_geo, factor
 
 
+# A PROJECT header can carry sub-millimeter coordinate quantization well
+# beyond binary64 roundoff. Bound it by one projected XY resolution unit
+# (0.1 mm), only on the independent 3DEP 10 km tile grid. See Terrain M3.
+PROJECT_XY_M = 0.0001
+# No raster may spend more of a cell on numerical uncertainty than
+# the projected XY precision above spends on a one-meter cell.
+MAX_GRID_ERROR_PX = PROJECT_XY_M / 1.0
+
+
+def _project_grid(src, record):
+    """Recognize the projected 10 km index and six-cell collar of a 1 m product."""
+    t = src.transform
+    if (record["dataset"] != "PROJECT" or (src.width, src.height) != (10012, 10012)
+            or (t.a, t.b, t.d, t.e) != (1, 0, 0, -1)
+            or not src.crs.is_projected or src.crs.linear_units_factor[1] != 1):
+        return False
+    return all(abs(v - round(v / 10000) * 10000) <= PROJECT_XY_M
+               for v in (t.c + 6, t.f - 6))
+
+
+def _grid_offset(ref, src, project_grid=False):
+    """Return a validated integer translation, or None for a different lattice.
+
+    Solve on relative origins to avoid subtracting large transformed coordinates.
+    Bound rounding of the two origins and forward affine evaluation in native
+    units. Check both axes in pixels, including accumulated basis error at
+    the far edges. Never let poorly conditioned transforms widen the test.
+    """
+    if ref.crs != src.crs:
+        return None
+    t, u = ref.transform, src.transform
+    dx, dy = u.c - t.c, u.f - t.f
+    col = (t.e * dx - t.b * dy) / t.determinant
+    row = (t.a * dy - t.d * dx) / t.determinant
+    if not isfinite(col) or not isfinite(row):
+        return None
+    col, row = round(col), round(row)
+    errors, bounds = [], []
+    for a, b, c, p, q, r in ((t.a, t.b, t.c, u.a, u.b, u.c),
+                             (t.d, t.e, t.f, u.d, u.e, u.f)):
+        # One ulp per encoded value and rounded product. Different step
+        # lengths/shears must agree to storage precision, even on tiny tiles.
+        if abs(a - p) > ulp(a) + ulp(p) or abs(b - q) > ulp(b) + ulp(q):
+            return None
+        x, y = a * col, b * row
+        residual = abs(fsum((r, -c, -x, -y)))
+        drift = abs(a - p) * src.width + abs(b - q) * src.height
+        rounding = ulp(c) + ulp(r) + ulp(x) + ulp(y) + abs(col) * ulp(a) + abs(row) * ulp(b)
+        if residual > rounding + (PROJECT_XY_M if project_grid else 0):
+            return None
+        errors.append(residual + drift)
+        bounds.append(rounding + drift)
+    # Reject ambiguous input precision as well as actual displacement.
+    for ex, ey in (errors, bounds):
+        if max(abs(t.e)*ex + abs(t.b)*ey, abs(t.d)*ex + abs(t.a)*ey) > abs(t.determinant) * MAX_GRID_ERROR_PX:
+            return None
+    return col, row
+
+
 def _raster_windows(plan, paths, regions, stop, progress, datum_override, unit_override, provider,
                     streaming, verify_only=False, metadata=None, metrics=None):
     """Open each selected raster once. Read a fresh mosaic with halo per region."""
@@ -277,18 +336,21 @@ def _raster_windows(plan, paths, regions, stop, progress, datum_override, unit_o
                 raise ValueError(f"Could not open DEM as GeoTIFF/COG: {exc}") from exc
             record, forward, reverse, unit = inspect_raster(src, product, area, datum_override, unit_override)
             records.append(record)
-            group = None
+            project_grid = _project_grid(src, record)
             for candidate in groups:
                 ref = candidate["src"]
-                t, u = ref.transform, src.transform
-                if ref.crs == src.crs and all(abs(a-b) < 1e-9 for a,b in zip((t.a,t.b,t.d,t.e),(u.a,u.b,u.d,u.e))):
-                    dx, dy = ~t * (u.c, u.f)
-                    if abs(dx-round(dx)) < 1e-6 and abs(dy-round(dy)) < 1e-6:
-                        group = candidate
-                        break
-            if group is None:
-                group = {"src": src, "forward": forward, "reverse": reverse, "members": []}
+                offset = _grid_offset(ref, src, project_grid and candidate["project_grid"])
+                if offset is not None:
+                    group = candidate
+                    break
+                if ref.crs == src.crs and record["dataset"] == "PROJECT":
+                    raise ValueError("Incompatible USGS project grids: check resolution, rotation and tile origins")
+            else:
+                offset = (0, 0)
+                group = {"src": src, "forward": forward, "reverse": reverse, "members": [],
+                         "project_grid": project_grid}
                 groups.append(group)
+            record["grid_offset_px"] = offset
             group["members"].append((src, record, unit))
         if not records:
             raise ValueError("No supported GeoTIFF DEM selected")
@@ -391,8 +453,7 @@ def _read_window(np, group, window, stop):
     mosaic = np.full((bottom-top, right-left), np.nan, dtype="float64")
     for src, record, unit in group["members"]:
         check_cancel(stop)
-        dx, dy = ~group["src"].transform * (src.transform.c, src.transform.f)
-        dx, dy = round(dx), round(dy)
+        dx, dy = record["grid_offset_px"]
         x0, y0, x1, y1 = max(left,dx), max(top,dy), min(right,dx+src.width), min(bottom,dy+src.height)
         if x1 <= x0 or y1 <= y0:
             continue

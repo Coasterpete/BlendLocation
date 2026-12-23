@@ -23,6 +23,14 @@ Terrain M3 imports geographic sites as editable Blender meshes in a site-owned *
 
 GeoTIFF checks a maximum of **4,000,000 support pixels per window** and **64,000,000 visits per site**, including repeated support pixels. When a fine raster needs a window beyond its workspace budget, source I/O subdivides on the same sampling lattice. NoData between output samples is an error, as are incomplete kernels or incompatible datums. Compatible rasters share interpolation kernels, and valid older pixels can fill overlapping gaps in established product order. Remote cache blocks retain checksum, range, and version validation. Missing coverage, incompatible seams, and network failures preserve the selected source and spacing and return an error.
 
+### Joining native tiles
+
+Each raster retains its original transform in site metadata. The first product in an aligned group anchors sampling. The reader solves for relative origins in the native basis, checks the proposed integer displacement in both axes, and reuses that validated offset for every window. It bounds binary64 rounding in the origins, coefficients and projected displacement, including drift to the far tile edges. A shared fractional origin is valid. Different CRSs stay separate and incompatible vertical datums fail.
+
+The [USGS 1 m product specification](https://pubs.usgs.gov/publication/tm11B7) defines 10 km blocks with a six-cell collar. Some project files encode slightly different origins for adjacent blocks. Their discrepancies exceed binary64 arithmetic noise. Only north-up, meter-based 10,012 × 10,012 PROJECT grids with 1 m cells and origins on that block layout qualify for a source precision allowance. Both origins and the relative displacement must agree with the layout within 0.1 mm per axis. This independent bound uses one [projected XY resolution unit](https://pro.arcgis.com/en/pro-app/3.3/tool-reference/environment-settings/xy-resolution.htm) as a conservative limit. It is a reader policy, not a claim about the software that produced a tile. No grid can lose more than that fraction of a 1 m cell to numerical uncertainty. Same-CRS project tiles that disagree fail before sampling.
+
+Matching cells enter the native mosaic unchanged with no intermediate resampling. Normal bilinear sampling onto the requested mesh and full native NoData checks still apply. Consecutive missing cache blocks within a single raster read can share one validated HTTP range. Each block retains its checksum and version key. Response bytes and all three possible attempts count against the existing budgets.
+
 ## Scene publication and editing
 
 The worker acquires the source and prepares numeric buffers without calling Blender. The main-thread timer commits at most one chunk per step using bulk writes for positions, regular-grid edges and corners, polygons, and UVs. Edit detection reads Blender's stored mesh attributes and encoded normals directly. Pre-hardening mesh fingerprints are still recognized. The synchronous `bpy.ops.blendlocation.import_terrain('EXEC_DEFAULT', mode=...)` follows the same path.
@@ -116,7 +124,7 @@ Offline regression covers bounded windows and raster gaps, exact shared coordina
 
 CPython 3.12 ran **123 tests with Rasterio and pyproj** and **109 passed with 14 optional cases skipped** using only the standard library. In the focused Blender 5.3.0 test, **2,148 shared-corner comparisons** agreed exactly in elevation and UV at matching positions. The worst observed normal difference was approximately **0.043°**. The reopened retiled site passed the same checks. The hardening tests also compare both contour implementations on modified terrain and verify legacy signatures, archived normal edits, and abandoned spool cleanup.
 
-Finish the foreground acceptance pass for 0.5.0 and record viewport and undo costs. The next major milestone is 0.6.0 geographic provider expansion. See [provider research](GEOGRAPHIC_PROVIDERS.md).
+For the subsequent Blender 5.3.1 foreground checks, viewport and undo measurements, direct USGS regression and outstanding human review, see `docs/QUALIFICATION_0.5.0.md` in the source repository.
 
 ## Adaptive-resolution proposal
 
@@ -124,7 +132,7 @@ Keep one geographic coordinate and UV system. Lay out explicit resolution region
 
 Keep published geometry editable. Validate source support and memory by region before committing, and compare contour and raycast errors against a uniform high-resolution reference. A possible distance-dependent viewport LOD can use a separate display representation so measurement and editing keep stable topology. M3 implements uniform resolution.
 
-## Manual acceptance still required
+## Foreground acceptance checklist
 
 1. Install the ZIP from disk. Record Blender's exact build, GPU backend, OS, and display scale. Check normal and high DPI with the picker and sidebar resized. Pan, zoom, select a footprint, and check attribution and input outside the picker.
 2. Import a fixture with several chunks and explicit imagery. Orbit and pan during acquisition and commit, then undo a completed import. Record visible stalls, especially when imagery initializes, the site appears, or Blender evaluates undo. Check progress, direction, texture continuity, and shading at seams in Material Preview and Rendered modes. Use a grazing light to inspect normals.

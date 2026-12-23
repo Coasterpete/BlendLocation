@@ -104,7 +104,7 @@ class RangeFS:
             raise FileNotFoundError(path)
         return RangeFile(self)
 
-    def block(self, index):
+    def block(self, index, last=None):
         check_cancel(self.stop)
         start = index * self.block_size
         end = min(self.length, start + self.block_size) - 1
@@ -118,6 +118,15 @@ class RangeFS:
             if len(data) == size and hashlib.sha256(data).digest() == cached[:32]:
                 return data
             path.unlink(missing_ok=True)
+        # GDAL often asks for a compressed strip spanning many cache blocks.
+        # Combine only contiguous misses within this read. Keep individual
+        # checksums and cap the additional response buffer at 1 MB.
+        final = index
+        while (last is not None and final < last and (final - index + 2) * self.block_size <= 1_000_000
+               and not (self.cache / str(final + 1)).is_file()):
+            final += 1
+        end = min(self.length, (final + 1) * self.block_size) - 1
+        size = end - start + 1
         # Count retry allowance as well, so failures cannot escape the budget.
         self.budget.consume(size * 3, attempts=3)
         headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
@@ -127,9 +136,12 @@ class RangeFS:
         if (status != 206 or response.get("content-range") != f"bytes {start}-{end}/{self.length}"
                 or len(data) != size or (self.etag and response.get("etag") != self.etag)):
             raise ValueError("DEM server returned invalid byte ranges or changed version; use a local GeoTIFF")
-        check_cancel(self.stop)
-        atomic(path, hashlib.sha256(data).digest() + data)
-        return data
+        for offset in range(0, size, self.block_size):
+            check_cancel(self.stop)
+            block = data[offset:offset + self.block_size]
+            path = self.cache / str(index + offset // self.block_size)
+            atomic(path, hashlib.sha256(block).digest() + block)
+        return data[:self.block_size]
 
 
 class RangeFile(io.RawIOBase):
@@ -160,7 +172,7 @@ class RangeFile(io.RawIOBase):
         end, result = min(self.fs.length, self.position + size), bytearray()
         while self.position < end:
             index, offset = divmod(self.position, self.fs.block_size)
-            block = self.fs.block(index)
+            block = self.fs.block(index, (end - 1) // self.fs.block_size)
             count = min(end - self.position, len(block) - offset)
             result.extend(block[offset:offset + count])
             self.position += count

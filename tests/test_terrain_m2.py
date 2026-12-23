@@ -7,10 +7,11 @@ import hashlib
 import importlib
 import io
 import json
-from math import ceil, floor
+from math import ceil, floor, nextafter
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -118,6 +119,47 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class RangeTests(unittest.TestCase):
+    def test_combined_range_failure_cannot_publish_partial_blocks(self):
+        size = http.RangeFS.block_size * 3
+        head = b"", {"Content-Length": str(size), "ETag": "v1"}, 200
+        replies = [(bytes(size), {"Content-Range": f"bytes 0-{size-1}/{size}", "ETag": "v2"}, 206),
+                   (bytes(size-1), {"Content-Range": f"bytes 0-{size-2}/{size}", "ETag": "v1"}, 206)]
+        for reply in replies:
+            with tempfile.TemporaryDirectory() as tmp, patch.object(http, "request", side_effect=[head, reply]):
+                fs = http.RangeFS("https://test/t.tif", tmp)
+                with self.assertRaisesRegex(ValueError, "invalid byte ranges"):
+                    fs.open(fs.url).read()
+                self.assertFalse(fs.cache.exists())
+                self.assertEqual(fs.budget.bytes, size * 3)
+
+    def test_coalesce_only_requested_misses_and_charge_retries(self):
+        block = http.RangeFS.block_size
+        payload = bytes(range(251)) * 1100
+        ranges = []
+
+        def service(url, stop=None, headers=None, method=None, limit=0):
+            if method == "HEAD":
+                return b"", {"Content-Length": str(len(payload)), "ETag": "v"}, 200
+            self.assertEqual(headers["If-Match"], "v")
+            a, b = map(int, headers["Range"][6:].split("-"))
+            ranges.append((a, b))
+            self.assertEqual(limit, b - a + 1)
+            return payload[a:b+1], {"Content-Range": f"bytes {a}-{b}/{len(payload)}", "ETag": "v"}, 206
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(http, "request", service):
+            fs = http.RangeFS("https://test/t.tif", tmp)
+            fs.block(2)
+            with fs.open(fs.url) as stream:
+                stream.seek(17)
+                self.assertEqual(stream.read(3 * block), payload[17:17 + 3 * block])
+                self.assertFalse((fs.cache / "4").exists())
+                self.assertEqual(stream.read(), payload[17 + 3 * block:])
+            self.assertEqual(ranges, [(2*block, 3*block-1), (0, 2*block-1),
+                                      (3*block, 4*block-1), (4*block, len(payload)-1)])
+            self.assertEqual((fs.budget.requests, fs.budget.bytes), (15, 3 * len(payload)))
+            self.assertEqual(fs.open(fs.url).read(), payload)
+            self.assertEqual(len(ranges), 4)
+
     def test_ranges_cache_validation_corruption_and_version_key(self):
         payload=bytes(range(256))*500
         def service(url,stop=None,headers=None,method=None,limit=0):
@@ -209,6 +251,103 @@ class RasterTests(unittest.TestCase):
 
     def fetch(self, paths=None, sampling=1, **kwargs):
         return usgs.LocalGeoTIFFProvider(str(paths or self.path),sampling,**kwargs).fetch(self.area)
+
+    def test_3dep_north_south_header_precision_and_native_seam(self):
+        # Actual Thunder Ridge transforms. Sparse synthetic blocks straddle
+        # the 12-row overlap, sharing one analytical native elevation plane.
+        x, south, north = 399993.9999740046, 4530006.000046933, 4540006.000053378
+        lon, lat = pyproj.Transformer.from_crs(26917, 4326, always_xy=True).transform(x + 4500, south - 6)
+        area = geo.Area(lat, lon, 50, 50)
+        inputs = []
+        for i, origin in enumerate((south, north)):
+            path = self.path.with_name(f"{i}.tif")
+            t = rasterio.Affine(1, 0, x, 0, -1, origin)
+            row = 0 if i == 0 else 10012 - 64
+            samples = np.arange(row, row + 64) - i * 10000
+            data = np.broadcast_to((320 + samples[:, None] / 8), (64, 128)).astype("float32")
+            with rasterio.open(path, "w", driver="GTiff", width=10012, height=10012, count=1,
+                               crs=26917, transform=t, dtype="float32", nodata=-999999,
+                               sparse_ok=True, tiled=True, blockxsize=128, blockysize=128) as dst:
+                dst.write(data, 1, window=rasterio.windows.Window(4440, row, 128, 64))
+            inputs.append((path, usgs.product_from_item(item(id=str(i)), "PROJECT"), None))
+        provider = usgs.USGS3DEPProvider(self.tmp.name, 2)
+        with patch.object(provider, "_paths", return_value=inputs):
+            coverage = provider.check_coverage(area)
+            self.assertEqual(coverage.status, "NATIVE_1M", coverage.message)
+            grid = provider.fetch(area)
+            _, streamed = next(provider.iter_windows(terrain.plan_terrain(area, 2, provider.limits)))
+        np.testing.assert_array_equal(streamed.elevations, grid.elevations)
+        self.assertEqual(grid.source.vertical_datum, "NAVD88")
+        self.assertEqual(grid.source.horizontal_crs, "EPSG:26917")
+        self.assertEqual(grid.source.products[1]["transform"][5], north)
+        self.assertEqual(grid.source.products[1]["grid_offset_px"], (0, -10000))
+        forward = pyproj.Transformer.from_crs(4326, 26917, always_xy=True)
+        for y, values in zip(grid.latitudes, grid.elevations):
+            for longitude, z in zip(grid.longitudes, values):
+                _, northing = forward.transform(longitude, y)
+                self.assertAlmostEqual(z, 320 + (south - northing - .5) / 8, places=8)
+
+    def test_grid_precision_both_axes_fractional_origins_and_incompatible_grids(self):
+        affine = rasterio.Affine
+        crs = rasterio.crs.CRS.from_epsg(26917)
+        def tile(t, crs=crs):
+            return SimpleNamespace(transform=t, width=10012, height=10012, crs=crs)
+
+        ref = tile(affine(1, 0, 399994, 0, -1, 4530006))
+        for dx, dy in ((10000, 0), (-10000, 0), (0, -10000), (0, 10000)):
+            t = ref.transform * affine.translation(dx, dy)
+            near = tile(affine(1, 0, t.c + .00000645, 0, -1, t.f - .00000645))
+            self.assertTrue(usgs._project_grid(near, {"dataset": "PROJECT"}))
+            self.assertFalse(usgs._project_grid(near, {"dataset": "local"}))
+            self.assertEqual(usgs._grid_offset(ref, near, True), (dx, dy))
+            self.assertEqual(usgs._grid_offset(near, ref, True), (-dx, -dy))
+            self.assertIsNone(usgs._grid_offset(ref, near))
+        for delta in (.0002, -.001, .125, .5):
+            other = tile(ref.transform * affine.translation(10000, delta))
+            self.assertFalse(usgs._project_grid(other, {"dataset": "PROJECT"}))
+            self.assertIsNone(usgs._grid_offset(ref, other, True))
+        for change in (affine.scale(2), affine.scale(1 + 1e-10, 1), affine.rotation(.001)):
+            self.assertIsNone(usgs._grid_offset(ref, tile(ref.transform * change)))
+        self.assertIsNone(usgs._grid_offset(ref, tile(ref.transform, rasterio.crs.CRS.from_epsg(26918))))
+        for step in (1., .25, .00001):
+            t = affine(step, 0, -82.125, 0, -step, 40.375)
+            u = t * affine.translation(-32, 64)
+            neighbor = tile(affine(step, 0, nextafter(u.c, 0), 0, -step, nextafter(u.f, 0)))
+            self.assertEqual(usgs._grid_offset(tile(t), neighbor), (-32, 64))
+            self.assertIsNone(usgs._grid_offset(tile(t), tile(u * affine.translation(.01, 0))))
+
+    def test_project_misalignment_rejected_even_if_one_tile_covers_site(self):
+        t = write_plane(self.path, self.area)
+        other = self.path.with_name("bad.tif")
+        paths = [(p, usgs.product_from_item(item(id=p.stem), "PROJECT"), None) for p in (self.path, other)]
+        provider = usgs.USGS3DEPProvider(self.tmp.name, 2)
+        for change in (rasterio.Affine.translation(.25, 0), rasterio.Affine.scale(1.001)):
+            write_plane(other, self.area, transform=t * change)
+            with patch.object(provider, "_paths", return_value=paths):
+                with self.assertRaisesRegex(ValueError, "Incompatible USGS project grids"):
+                    provider.fetch(self.area)
+
+    def test_rotated_lattice_and_coordinate_precision_limits(self):
+        affine = rasterio.Affine
+        crs = rasterio.crs.CRS.from_epsg(26917)
+
+        def tile(t):
+            return SimpleNamespace(transform=t, width=10012, height=10012, crs=crs)
+
+        t = affine(.8, .6, 399994.125, .6, -.8, 4530006.25)
+        other = t * affine.translation(10000, -10000)
+        self.assertEqual(usgs._grid_offset(tile(t), tile(other)), (10000, -10000))
+        self.assertFalse(usgs._project_grid(tile(t), {"dataset": "PROJECT"}))
+        # At this magnitude a binary64 ULP is already multiple pixels.
+        huge = affine(1, 0, 2.**54, 0, -1, 4530006)
+        self.assertIsNone(usgs._grid_offset(tile(huge), tile(huge * affine.translation(100, 0))))
+        # Both headers individually fit the collar. Their relative offset
+        # exceeds one XY resolution unit, so they still cannot share a grid.
+        a = tile(affine(1, 0, 399994.00008, 0, -1, 4530006))
+        b = tile(affine(1, 0, 409993.99992, 0, -1, 4530006))
+        for src in (a, b):
+            self.assertTrue(usgs._project_grid(src, {"dataset": "PROJECT"}))
+        self.assertIsNone(usgs._grid_offset(a, b, True))
 
     def test_codec_metadata_plane_values_orientation_position_and_uv(self):
         write_plane(self.path,self.area)
