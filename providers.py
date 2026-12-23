@@ -1,12 +1,14 @@
 """Provider-neutral elevation grids with explicit source provenance and budgets."""
 from math import ceil, cos, floor, isfinite, pi, radians
+from functools import lru_cache
+from time import perf_counter
 import os
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .geo import lat_to_pixel, lon_to_pixel, pixel_to_lat, pixel_to_lon
-from .terrain import DEFAULT_SAMPLING_M, ElevationGrid, SourceInfo, clip_grid
+from .terrain import DEFAULT_SAMPLING_M, ElevationGrid, SourceInfo, clip_grid, sample_grid
 from .imagery import check_cancel
 from .terrarium import decode_terrarium
 from .map_imagery import _write_atomic
@@ -62,7 +64,11 @@ class MapzenTerrariumProvider(DEMProvider):
 
     @staticmethod
     def _extent(area, zoom):
-        west, south, east, north = area.bounds
+        return MapzenTerrariumProvider._pixel_window(area.bounds, zoom)
+
+    @staticmethod
+    def _pixel_window(bounds, zoom):
+        west, south, east, north = bounds
         x0 = max(0, floor(lon_to_pixel(west, zoom) - 0.5))
         x1 = min(256 * 2 ** zoom - 1, ceil(lon_to_pixel(east, zoom) - 0.5))
         y0 = max(0, floor(lat_to_pixel(north, zoom) - 0.5))
@@ -100,7 +106,7 @@ class MapzenTerrariumProvider(DEMProvider):
                 path.unlink(missing_ok=True)
         url = TILE_URL.format(z=zoom, x=x, y=y)
         try:
-            with urlopen(Request(url, headers={"User-Agent": "BlendLocation/0.4.0 (https://github.com/Coasterpete/BlendLocation)"}), timeout=20) as response:
+            with urlopen(Request(url, headers={"User-Agent": "BlendLocation/0.5.0 (https://github.com/Coasterpete/BlendLocation)"}), timeout=20) as response:
                 data = response.read(2_000_001)
             if len(data) > 2_000_000:
                 raise ValueError("Terrain tile exceeds 2 MB limit")
@@ -117,11 +123,8 @@ class MapzenTerrariumProvider(DEMProvider):
         except (URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(f"Could not download terrain tile {zoom}/{x}/{y}: {exc}") from exc
 
-    def fetch(self, area, progress=lambda done, total: None, stop=None):
-        check_cancel(stop)
-        area.validate()
-        plan = self.plan(area)
-        zoom, (x0, x1, y0, y1) = plan.zoom, plan.extent
+    def _window(self, plan, extent, read_tile, progress, stop):
+        zoom, (x0, x1, y0, y1) = plan.zoom, extent
         tiles = [(x, y) for y in range(y0 // 256, y1 // 256 + 1)
                  for x in range(x0 // 256, x1 // 256 + 1)]
         # Hold only one decoded tile alongside the bounded support grid. Disk
@@ -130,17 +133,48 @@ class MapzenTerrariumProvider(DEMProvider):
         progress(0, len(tiles))
         for index, (x, y) in enumerate(tiles, 1):
             check_cancel(stop)
-            decoded = self._tile(zoom, x, y)
+            decoded = read_tile(zoom, x, y)
             check_cancel(stop)
             left, right = max(x0, x * 256), min(x1 + 1, (x + 1) * 256)
             for row in range(max(y0, y * 256), min(y1 + 1, (y + 1) * 256)):
                 elevations[row - y0][left - x0:right - x0] = decoded[row % 256][left % 256:left % 256 + right - left]
             progress(index, len(tiles))
         check_cancel(stop)
-        return clip_grid(ElevationGrid(
+        return ElevationGrid(
             [pixel_to_lon(x + 0.5, zoom) for x in range(x0, x1 + 1)],
             [pixel_to_lat(y + 0.5, zoom) for y in range(y0, y1 + 1)],
-            elevations, self.id, zoom, plan.source, notices=plan.notices), area, stop=stop)
+            elevations, self.id, zoom, plan.source, notices=plan.notices)
+
+    def fetch(self, area, progress=lambda done, total: None, stop=None):
+        check_cancel(stop)
+        plan = self.plan(area)
+        return clip_grid(self._window(plan, plan.extent, self._tile, progress, stop), area, stop=stop)
+
+    def stream_workspace(self, terrain_plan):
+        # Keep four decoded tiles, a decode in progress and one cropped support grid.
+        self.plan(terrain_plan.area)
+        return 5 * 256 ** 2 * 40
+
+    def iter_windows(self, terrain_plan, progress=lambda done, total: None, stop=None, *, metrics=None):
+        metrics = metrics if metrics is not None else {}
+        plan = self.plan(terrain_plan.area)
+        workspace = self.stream_workspace(terrain_plan)
+        read_tile = lru_cache(maxsize=4)(self._tile)
+        for index, chunk in enumerate(terrain_plan.chunks(), 1):
+            check_cancel(stop)
+            longitudes, latitudes = terrain_plan.coordinates(terrain_plan.halo(chunk))
+            extent = self._pixel_window((longitudes[0], latitudes[-1], longitudes[-1], latitudes[0]), plan.zoom)
+            x0, x1, y0, y1 = extent
+            terrain_plan.enforce_streaming(workspace + (x1 - x0 + 1) * (y1 - y0 + 1) * 40)
+            started = perf_counter()
+            window = self._window(plan, extent, read_tile, lambda done, total: None, stop)
+            metrics["tile_read_decode"] = metrics.get("tile_read_decode", 0) + perf_counter() - started
+            started = perf_counter()
+            grid = sample_grid(window, longitudes, latitudes, stop=stop)
+            metrics["interpolation"] = metrics.get("interpolation", 0) + perf_counter() - started
+            grid.requested_spacing_m = terrain_plan.requested_spacing_m
+            progress(index, terrain_plan.chunk_count)
+            yield chunk, grid
 
 
 class FixtureProvider(DEMProvider):

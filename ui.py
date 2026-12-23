@@ -6,8 +6,7 @@ from .geo import Area
 from .geocoding import ATTRIBUTION
 from .imagery import QUALITY, plan_imagery
 from .site_tools import ACRE_M2
-from .terrain import TerrainLimits, plan_terrain
-from .providers import provider_from_options
+from .acquisition import terrain_preflight
 
 
 def acquisition_button(layout, text, mode="IMPORT", icon="MESH_GRID"):
@@ -40,7 +39,7 @@ class SidebarPanel:
 
 
 class BLENDLOCATION_PT_main(SidebarPanel, bpy.types.Panel):
-    bl_label = "BlendLocation 0.4"
+    bl_label = "BlendLocation 0.5"
     bl_idname = "BLENDLOCATION_PT_main"
 
     def draw(self, context):
@@ -126,12 +125,12 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
         site = sites.active_site(context)
         try:
             area = sites.area_for_site(site) if site else operators.settings_area(settings)
-            plan = plan_terrain(area, float(settings.sampling_m),
-                                TerrainLimits(settings.max_terrain_vertices, settings.terrain_memory_mb))
-            layout.label(text=f"Requested mesh: {plan.columns:,} × {plan.rows:,} · {plan.vertex_count:,} vertices")
+            options = operators.options_from_settings(settings)
+            plan, source = terrain_preflight(area, options, streaming=True)
+            layout.label(text=f"{plan.columns:,} × {plan.rows:,} samples · {plan.chunk_count} chunks")
+            layout.label(text=f"{plan.stored_vertices:,} mesh vertices incl. shared edges")
             sx, sy = plan.spacing
             layout.label(text=f"Generated mesh spacing: {sx:.3f} × {sy:.3f} m")
-            options = operators.options_from_settings(settings)
             if settings.provider == "USGS":
                 import textwrap
                 layout.label(text=f"Check footprint: {site.name}" if site else "Check footprint: Location")
@@ -141,9 +140,7 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
                            else "Elevation coverage not checked for this footprint/product/settings")
                 for line in textwrap.wrap(message, width=48):
                     layout.label(text=line)
-            source = provider_from_options(options)
             dem_plan = source.plan(area)
-            source_samples = dem_plan.support_samples
             if dem_plan.source.synthetic:
                 layout.label(text="Synthetic fixture; no native ground resolution", icon="INFO")
             else:
@@ -154,11 +151,10 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
                 if dem_plan.source.tile_spacing_m:
                     layout.label(text=f"z{dem_plan.zoom} · ~{dem_plan.source.tile_spacing_m:.2f} m tile pixels")
                 layout.label(text="Bilinear resampling; no new elevation detail", icon="INFO")
-            layout.label(text=f"Terrain estimate: ~{plan.estimated_memory_mb(source_samples):,} MB")
+            layout.label(text=f"Terrain estimate: ~{plan.streaming_memory_mb(source.stream_workspace(plan)):,} MB")
             if settings.provider in {"USGS", "LOCAL_DEM"}:
                 layout.label(text="Native raster windows refine budget before import")
             layout.label(text="Excludes existing scene, undo and imagery")
-            plan.enforce(source_samples, single_mesh=True)
         except ValueError as exc:
             box = layout.box()
             box.alert = True
@@ -171,10 +167,10 @@ class BLENDLOCATION_PT_terrain(SidebarPanel, bpy.types.Panel):
         budgets.prop(settings, "terrain_memory_mb")
         if settings.provider == "MAPZEN":
             budgets.prop(settings, "max_dem_tiles")
-        layout.label(text="Single mesh: 1,100,000 vertex safety ceiling")
+        budgets.prop(settings, "terrain_chunk_cells")
         if site:
             acquisition_button(layout, "Replace Source Terrain…", "TERRAIN")
-            layout.label(text="Replaces terrain edits; keeps object and modifiers", icon="INFO")
+            layout.label(text="Edited meshes and displaced chunks are archived", icon="INFO")
             manage_button(layout, "Select Terrain", "SELECT")
             manage_button(layout, "Toggle Terrain", "TERRAIN")
             layout.label(text=f"Elevation {site.get('elevation_min_m', 0):.1f}–{site.get('elevation_max_m', 0):.1f} m")

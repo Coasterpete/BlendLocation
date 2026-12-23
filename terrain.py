@@ -8,16 +8,20 @@ SAMPLING_ITEMS = [(str(spacing), f"{name} · {spacing} m", "Requested mesh spaci
                   for name, spacing in (("Ultra", 1), ("Very High", 2), ("High", 5),
                                         ("Standard", 10), ("Low", 25), ("Regional", 90))]
 DEFAULT_SAMPLING_M = 10
-# M1 keeps one Blender terrain object for compatibility. The chunk iterator below
-# is ready for a future transactional, modal multi-object scene commit.
+# The original full-grid and single-mesh scripting APIs keep their safety limit.
 MAX_SINGLE_MESH_VERTICES = 1_100_000
+DEFAULT_CHUNK_CELLS = 256
+DEFAULT_SITE_VERTICES = 5_000_000
+MAX_SITE_VERTICES = 6_000_000
+DEFAULT_SITE_MEMORY_MB = 1536
+MAX_CHUNKS = 512
 
 
 @dataclass(frozen=True)
 class TerrainLimits:
     max_vertices: int = MAX_SINGLE_MESH_VERTICES
     max_memory_mb: int = 1024
-    chunk_cells: int = 256
+    chunk_cells: int = DEFAULT_CHUNK_CELLS
 
     def validate(self):
         if (not isinstance(self.max_vertices, int) or self.max_vertices < 4
@@ -62,6 +66,38 @@ class TerrainPlan:
     def chunk_count(self):
         return ceil(self.cells_x / self.limits.chunk_cells) * ceil(self.cells_y / self.limits.chunk_cells)
 
+    @property
+    def stored_vertices(self):
+        step = self.limits.chunk_cells
+        return (self.cells_x + ceil(self.cells_x / step)) * (self.cells_y + ceil(self.cells_y / step))
+
+    @property
+    def largest_chunk_vertices(self):
+        step = self.limits.chunk_cells
+        return (min(self.cells_x, step) + 1) * (min(self.cells_y, step) + 1)
+
+    def streaming_memory_mb(self, working_bytes=0):
+        # Scene mesh/edges, normals, geographic UVs, one preparation/commit
+        # buffer set and provider workspace. The previous scene and undo are extra.
+        return ceil((self.stored_vertices * 210 + self.largest_chunk_vertices * 240 + working_bytes) / 1_000_000) + 48
+
+    def enforce_streaming(self, working_bytes=0):
+        if self.chunk_count > MAX_CHUNKS or self.largest_chunk_vertices > 513 ** 2:
+            raise ValueError(f"Terrain exceeds the chunk limits ({MAX_CHUNKS} objects, 263,169 vertices per chunk)")
+        if self.stored_vertices > min(self.limits.max_vertices, MAX_SITE_VERTICES):
+            raise ValueError(f"Terrain needs {self.stored_vertices:,} vertices including shared edges; "
+                             f"budget is {min(self.limits.max_vertices, MAX_SITE_VERTICES):,}. Resolution was not changed")
+        memory = self.streaming_memory_mb(working_bytes)
+        if memory > self.limits.max_memory_mb:
+            raise ValueError(f"Terrain needs approximately {memory:,} MB; budget is {self.limits.max_memory_mb:,} MB. "
+                             "Resolution was not changed")
+
+    def halo(self, chunk):
+        left, top = max(0, chunk.column - 1), max(0, chunk.row - 1)
+        right = min(self.cells_x, chunk.column + chunk.cells_x + 1)
+        bottom = min(self.cells_y, chunk.row + chunk.cells_y + 1)
+        return TerrainChunk(left, top, right - left, bottom - top)
+
     def estimated_memory_mb(self, source_samples=0):
         # Conservative planning estimate: Python geometry/topology, Blender mesh,
         # UV working arrays, source doubles and bounded decoded-tile buffers.
@@ -73,7 +109,7 @@ class TerrainPlan:
             raise ValueError(f"Terrain needs {self.vertex_count:,} vertices; budget is {self.limits.max_vertices:,}. "
                              "Reduce the area or explicitly choose coarser sampling; resolution was not changed")
         if single_mesh and self.vertex_count > MAX_SINGLE_MESH_VERTICES:
-            raise ValueError("Terrain exceeds the M1 single-mesh safety limit; multi-object chunk import is not yet available")
+            raise ValueError("Terrain exceeds the single-mesh compatibility limit; use the streamed import")
         memory = self.estimated_memory_mb(source_samples)
         if memory > self.limits.max_memory_mb:
             raise ValueError(f"Terrain needs approximately {memory:,} MB; budget is {self.limits.max_memory_mb:,} MB. "
@@ -90,9 +126,9 @@ class TerrainPlan:
         west, south, east, north = self.area.bounds
         # Global integer indices give shared edges bit-identical coordinates,
         # including partial final chunks. Never round per-chunk footprints.
-        return ([west + (east - west) * i / self.cells_x
+        return ([east if i == self.cells_x else west + (east - west) * i / self.cells_x
                  for i in range(chunk.column, chunk.column + chunk.cells_x + 1)],
-                [north - (north - south) * j / self.cells_y
+                [south if j == self.cells_y else north - (north - south) * j / self.cells_y
                  for j in range(chunk.row, chunk.row + chunk.cells_y + 1)])
 
 
@@ -210,18 +246,15 @@ def resample_grid(grid, plan, progress=lambda done, total: None, stop=None):
     return replace(result, requested_spacing_m=plan.requested_spacing_m)
 
 
-def iter_terrain_chunks(grid, plan, progress=lambda done, total: None, stop=None):
-    """Bounded mesh-ready chunks sharing one source and global sampling lattice.
-
-    Foundation API only: Blender multi-object commit remains disabled in M1.
-    Callers must release each yielded grid before advancing for bounded memory.
-    """
-    plan.enforce(len(grid.longitudes) * len(grid.latitudes))
+def iter_terrain_chunks(grid, plan, progress=lambda done, total: None, stop=None, *, halo=False):
+    """Sample one global lattice rectangle at a time, with optional normal support."""
+    if not halo:
+        plan.enforce(len(grid.longitudes) * len(grid.latitudes))
     grid.validate()
     for index, chunk in enumerate(plan.chunks()):
-        result = sample_grid(grid, *plan.coordinates(chunk), stop=stop)
-        yield chunk, replace(result, requested_spacing_m=plan.requested_spacing_m)
+        result = sample_grid(grid, *plan.coordinates(plan.halo(chunk) if halo else chunk), stop=stop)
         progress(index + 1, plan.chunk_count)
+        yield chunk, replace(result, requested_spacing_m=plan.requested_spacing_m)
 
 
 def mesh_data(grid, area):

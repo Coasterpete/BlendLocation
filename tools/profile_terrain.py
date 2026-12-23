@@ -14,9 +14,9 @@ from unittest.mock import patch
 import bpy
 
 
-def peak_working_set_mb():
+def process_working_set_mb():
     if sys.platform != "win32":
-        return None
+        return None, None
     from ctypes import wintypes
 
     class ProcessMemory(ctypes.Structure):
@@ -31,8 +31,12 @@ def peak_working_set_mb():
     get_memory = ctypes.windll.psapi.GetProcessMemoryInfo
     get_memory.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemory), wintypes.DWORD)
     if get_memory(process(), ctypes.byref(memory), memory.size):
-        return memory.peak / 1_000_000
-    return None
+        return memory.working_set / 1_000_000, memory.peak / 1_000_000
+    return None, None
+
+
+def peak_working_set_mb():
+    return process_working_set_mb()[1]
 
 
 def main():

@@ -22,7 +22,7 @@ def request(url, stop=None, headers=None, method=None, limit=8_000_000):
     for attempt in range(3):
         check_cancel(stop)
         try:
-            with urlopen(Request(url, headers={"User-Agent": "BlendLocation/0.4.0", **(headers or {})},
+            with urlopen(Request(url, headers={"User-Agent": "BlendLocation/0.5.0", **(headers or {})},
                                  method=method), timeout=TIMEOUT) as response:
                 data = response.read(limit + 1)
                 if len(data) > limit:

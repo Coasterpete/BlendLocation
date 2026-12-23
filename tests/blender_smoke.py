@@ -163,8 +163,11 @@ else:
     # site upgrade in Blender, using explicitly synthetic elevation data.
     settings.width = settings.height = 600
     settings.sampling_m = "1"
-    assert bpy.ops.blendlocation.import_terrain() == {"FINISHED"}
-    high_site = settings.active_site
+    # Seed the original pre-M3 single-mesh representation before testing its
+    # upgrade through the new operator. Multi-chunk imports have their own test.
+    area = operators.settings_area(settings)
+    grid, asset = operators.acquire(area, operators.options_from_settings(settings))
+    high_site = sites.create_site(bpy.context, area, grid, asset)
     high_obj, _, _ = assert_textured(high_site)
     assert len(high_obj.data.vertices) == 601 * 601 > 512 * 512
     assert high_site["requested_sampling_m"] == 1
@@ -178,6 +181,7 @@ else:
     high_obj["compatibility_property"] = True
     pointer = high_obj.as_pointer()
     settings.sampling_m = "2"
+    settings.terrain_chunk_cells = "512"
     assert bpy.ops.blendlocation.import_terrain(mode="TERRAIN") == {"FINISHED"}
     assert high_obj.as_pointer() == pointer and high_obj.location.x == 12
     assert high_obj["compatibility_property"] and high_site["blendlocation_schema"] == sites.SCHEMA

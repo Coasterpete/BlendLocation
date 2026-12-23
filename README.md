@@ -1,10 +1,10 @@
-# BlendLocation 0.4.0 — Terrain M2
+# BlendLocation 0.5.0 — Terrain M3
 
 BlendLocation is a GPL-3.0 extension for Blender **5.2.2+** that creates editable geographic sites: real elevation terrain, geographically aligned aerial materials, persistent site metadata, boundaries, measurements and contour lines. No paid mapping account is required. Mapzen needs no additional Python packages; native GeoTIFF sources require optional Rasterio and pyproj dependencies matching Blender's Python.
 
 ## Install and create a site
 
-1. In Blender, use **Preferences → Get Extensions → Install from Disk** and choose `dist/blendlocation-0.4.0.zip`.
+1. In Blender, use **Preferences → Get Extensions → Install from Disk** and choose `dist/blendlocation-0.5.0.zip`.
 2. Open **3D View → N sidebar → BlendLocation**. Use a scene with **Unit Scale = 1**; one Blender unit represents one meter.
 3. In **Location**, open **Add Location**. Search for a place, street address, or coordinates with **Search**, then click a result to move the map and rectangle there while keeping its width and height. Draw a rectangle, move it by dragging inside, resize its corners, pan with middle/right drag, and zoom with the mouse wheel. OSM street maps and USGS aerial previews remain available. Numerical latitude, longitude, width and height are also supported.
 4. In **Terrain**, choose Mapzen, USGS 3DEP, or a local DEM GeoTIFF and a sampling setting. For USGS, set up the optional raster dependencies and use **Check Native DEM Availability**. New scenes start with **DEM only**. Select USGS NAIP Plus, Ohio OSIP or a local georeferenced PNG explicitly to add imagery during import or later. Texture quality and terrain sampling are independent. Explicit imagery failures leave the site unchanged.
@@ -12,33 +12,33 @@ BlendLocation is a GPL-3.0 extension for Blender **5.2.2+** that creates editabl
 6. In the picker, **Confirm** copies the footprint into Location; **Import Site** confirms and creates terrain and imagery together. **Cancel / Esc** discards the picker footprint. **Create Geographic Site** also works directly from numerical input.
 7. Switch the viewport to **Material Preview** or **Rendered** to see the aerial material on the actual terrain. Solid viewport mode does not show image textures.
 
-GUI acquisition runs in a background worker. The main thread displays tile progress and commits the completed Blender data. Use **Cancel Acquisition** or **Esc** before commit to leave the scene unchanged; an in-flight HTTP request can take up to its timeout to stop. Python `EXEC_DEFAULT` calls run synchronously for scripting and headless tests.
+GUI acquisition and buffer preparation run in a background worker. Blender stages one terrain chunk per timer step and publishes the site after preparation succeeds. Acquisition and commit have separate progress. Use **Cancel Import** or **Esc** before publication to roll back the staged work. An active HTTP request can take its timeout to finish. Python EXEC_DEFAULT calls use the same path synchronously.
 
-## Terrain M2: native DEMs, mesh spacing and source detail
+## Terrain chunks, mesh spacing and source detail
 
 Choose **Ultra 1 m**, **Very High 2 m**, **High 5 m**, **Standard 10 m** (default), **Low 25 m** or **Regional 90 m**. Exact-footprint meshes use equal intervals no larger than the requested spacing. The Terrain panel distinguishes the requested and generated mesh spacings, delivered raster spacing, and established native source resolution. Site metadata keeps source CRS, datum, units, lineage and sampling method. Finer interpolation adds vertices while preserving the limits of source detail and accuracy.
 
 Mapzen supports zooms 0–15 for 256-pixel Terrarium tiles. Its mixed native DEM resolution varies and remains **unknown** at the site level in this release. The zoom-15 limit is reported when tile pixels are coarser than the requested mesh. Resource limits and missing tiles produce explicit errors, without changing the selected mesh spacing or substituting synthetic elevation.
 
-Terrain import supports bounded single meshes up to **1,100,000 vertices**, with configurable lower vertex budgets, a **1024 MB** default terrain memory estimate budget, and a **64-tile** default DEM budget. Memory estimates exclude existing scene data, undo and imagery. The former 512 × 512 restriction is removed: a 600 × 600 m site at 1 m creates 601 × 601 vertices. A 5 × 5 km site at 1 m needs **25,010,001 vertices** and is explicitly rejected. Choose a smaller footprint or explicitly choose coarser spacing.
+Sites use **256 × 256 cells per chunk** by default. The Terrain panel also offers 128 and 512 cells. Chunks share exact geographic edge samples and UVs. The default site budget is **5 million stored vertices** (including shared edges), with a **1,536 MB** terrain estimate and the existing **64-tile** default Mapzen budget. A 5 × 5 km site at 1 m still exceeds the available budget. See the [Terrain M3 report](docs/TERRAIN_M3_0.5.0.md) for the measured resource envelope, provider windows, and foreground checks.
 
 **USGS 3DEP:** project-based 1-meter DEMs are discovered through TNM Access, checked for complete catalog and native raster coverage, then acquired through bounded cached GeoTIFF/COG byte ranges. CRS, pixel spacing, elevation units, vertical datum and per-product lineage are recorded. Select Ultra to use genuine project 1 m data where available. Lower-resolution 1/3 arc-second DEMs require an explicit choice. S1M is a separate limited-coverage option: its delivered 1 m grid can contain coarser backfill, so native input resolution remains unknown without spatial-lineage validation. No automatic Mapzen fallback occurs.
 
 **Local DEM GeoTIFF:** import downloaded DEMs using their actual CRS and affine transform. The affine establishes delivered cell spacing. Upstream source detail depends on independently documented lineage. Adjacent same-grid files can be separated with `|`; missing vertical datum/units require a documented user declaration. GeoTIFF support is optional and no binary dependency is bundled. See [Terrain M2 dependency installation, supported products, accuracy and validation](docs/TERRAIN_M2_0.4.0.md).
 
-**Remaining work:** multi-object Blender chunk import is reserved for M3. The mesh/UV commit remains synchronous. Cross-project vertical reconciliation, incompatible-lattice seam blending and S1M spatial-lineage validation are not implemented. Ohio OSIP aerial imagery is not an elevation source; downloaded Ohio DEM GeoTIFFs can use the general local raster pipeline.
+**Source limitations:** cross-project vertical reconciliation, incompatible-lattice seam blending, and S1M lineage validation remain future work. Downloaded Ohio elevation GeoTIFFs can use the general local DEM pipeline.
 
 ## Manage a site
 
 Select **Active site** at the top of the sidebar. Each site is an ordinary Blender collection containing **Terrain**, **Geographic references**, **Site boundaries** and **Development**. The reference collection contains a geographic-origin axes object. Sites receive a persistent UUID; source terrain and imagery have independent revision counters.
 
 - **Import / Replace Site Imagery** uses the active site's stored origin and footprint. It updates the geographic UV layer and the generated imagery material without rebuilding terrain vertices. Terrain object identity, transforms, modifiers, custom properties, other UV layers and independent objects survive. Existing custom material slots remain available.
-- **Replace Source Terrain** replaces source terrain geometry using the active site's footprint and current elevation settings. It preserves the terrain object, transform, modifiers, material slots, site identity, development objects and references. **Edits to terrain vertices, topology and mesh-specific attributes are replaced**; duplicate edited terrain before a source update. Custom polygon material assignments need review after a topology change.
+- **Replace Source Terrain** uses the active site's footprint. When a chunk footprint matches, the object, transform, modifiers, and material slots survive. Edited meshes and chunks displaced by a new layout are saved in a hidden **Previous terrain** collection. Review the archive if custom attributes, materials, or modifiers need to be applied to the replacement.
 - **Toggle Terrain**, **Toggle Imagery** and **Toggle References / Boundaries** work independently. Imagery visibility changes the generated material, including rendered output.
 - **Rename Site** preserves the UUID. **Load Site Footprint into Location** prepares a new import at the same location. **Link Selected Objects to Development** adds collection membership while preserving existing memberships.
 - **Pack imagery into .blend** is enabled by default. Packed images survive cache deletion and reopening on another machine. **Pack Site Imagery Now** also packs existing site materials. When packing is disabled, preserve the absolute imagery asset paths or use Blender's normal external-data tools.
 
-New source data is acquired and validated before scene modification. Mesh/material preparation failures roll back the affected data. Existing 0.2.0 terrain collections can be selected and updated; successful updates add stable identity/schema metadata. No RidgePath dependency is introduced. Terrain remains a conventional mesh that supports editing, modifiers, raycasts and downstream terrain tools. `terrain_revision` changes on the site collection and terrain object after a terrain update.
+Existing single-mesh sites can be opened and updated. The active terrain objects are ordinary meshes in a Terrain collection. The site and its active meshes record the terrain revision. Geometry Nodes can consume the collection and downstream tools can query the evaluated surface across chunks. See the [site-wide contract and RidgePath workflow](docs/TERRAIN_M3_0.5.0.md#downstream-access).
 
 ## Boundaries and measurements
 
@@ -48,7 +48,7 @@ After editing, return to Object Mode, select the boundary and click **Measure Ed
 
 Enter points A/B in local meters or geographic coordinates and click **Measure Actual Terrain**. The extension raycasts the evaluated terrain, including modifiers, and reports horizontal distance, 3D straight-line distance, rise and endpoint grade. **Elevation at 3D Cursor** samples the actual terrain beneath the cursor. **Refresh Elevation Information** updates min/max elevations from evaluated geometry. Display units can be meters or feet; stored measurements remain meters. BVH border sampling allows a millimeter-scale numerical tolerance at mesh edges.
 
-**Generate Contour Lines** intersects evaluated terrain triangles with elevations at the selected interval. The result is ordinary editable mesh edges in Geographic references, marked with their source terrain revision. At most 200 elevation levels and 200,000 segments are allowed. Existing contours/boundaries are retained across source updates; regenerate or adjust them when the source revision changes.
+**Generate Contour Lines** intersects evaluated terrain triangles at the selected interval and welds the lines across chunk seams. The result is ordinary editable mesh edges in Geographic references, marked with their source terrain revision. The limit is 200 elevation levels and 200,000 unique segments. Generate new contours after terrain or modifier edits. On the headless 2 km fixture at 1 m, contour intersections took 1.24 s after hardening. [Benchmark and foreground checklist](docs/TERRAIN_M3_0.5.0.md#performance-hardening)
 
 ## Imagery sources
 
@@ -114,7 +114,7 @@ The configurable cache defaults to `%LOCALAPPDATA%/BlendLocation` on Windows, or
 - `sites.py`: Blender collection organization, metadata/schema, UUID/revisions, transactional mesh/material preparation and replacement.
 - `picker.py`, `map_math.py`, `map_imagery.py`: preserved native map picker and separate visible-map providers. `ui.py`: Location, Terrain, Imagery and Site sections.
 
-Run with Python 3.11+ and Blender 5.2.2 or newer. For an exact Blender version, pass `--blender PATH`. See the [release validation record](docs/RELEASE_VALIDATION_0.4.0.md) for tested Windows x64 versions, service results and remaining manual checks.
+Run with Python 3.11+ and Blender 5.2.2 or newer. For an exact Blender version, pass `--blender PATH`. See the [Terrain M3 report](docs/TERRAIN_M3_0.5.0.md) for the current qualification.
 
 ```sh
 python -m unittest discover -s tests -v
@@ -125,13 +125,13 @@ python tools/blender.py test --geodeps dist/geodeps313 --live-usgs-dem
 python tools/blender.py test --live-provider OHIO
 ```
 
-The driver searches a portable Blender under `dist/runtime`, PATH and common install locations. Override with `--blender PATH` or `BLENDER_EXECUTABLE`. All Blender preferences, extension repositories and test data use temporary directories inside this project's `dist`; normal Blender preferences and installed extensions are not changed. `build` validates the source manifest, builds the installable ZIP and validates it. `test` installs/enables the ZIP only in that temporary profile, checks 1/2/5/20 km synthetic textured sites at explicit Regional sampling, a 600 m site at 1 m, source replacement, legacy enum/site compatibility, identity/modifier preservation, rollback, memory rejection, measurements, contours and registration, then opens the saved file in a separate Blender process after deleting fixture cache images.
+The driver searches a portable Blender under `dist/runtime`, PATH and common install locations. Override with `--blender PATH` or `BLENDER_EXECUTABLE`. All Blender preferences, extension repositories and test data use temporary directories inside this project's `dist`; normal Blender preferences and installed extensions are not changed. `build` validates the source manifest, builds the installable ZIP and validates it. `test` installs/enables the ZIP only in that temporary profile, checks multi-chunk seam continuity, staged cancellation and rollback, Geometry Nodes, and 1/2/5/20 km synthetic textured sites at explicit Regional sampling, a 600 m site at 1 m, source replacement, legacy enum/site compatibility, identity/modifier preservation, rollback, memory rejection, measurements, contours and registration, then opens the saved file in a separate Blender process after deleting fixture cache images.
 
 The opt-in live acceptance test imports a real northern Ohio 5 km site, packs a 2500 × 2500 image onto Mapzen terrain, replaces imagery while preserving an independent development object, renders a preview and saves/reopens the scene. Artifacts remain under `dist/live-validation`. `tools/live_smoke.py` is an additional opt-in provider-only diagnostic.
 
 The separate `--live-usgs-dem` test acquires an authentic project 1 m DEM for a 50 m site and imports it headlessly with synthetic imagery to verify geographic UVs. `tools/usgs_probe.py` runs genuine DEM diagnostics without Blender. See the M2 report for dependency setup and actual results; missing optional libraries skip the offline raster cases explicitly.
 
-See [Terrain M2 workflow and development report](docs/TERRAIN_M2_0.4.0.md), [Terrain M1 version notes](docs/TERRAIN_M1_0.4.0.md), the historical [0.3 implementation report](docs/IMPLEMENTATION_0.3.0.md) and [manual GUI acceptance checks](docs/MANUAL_TESTING.md). Automated tests do not claim GUI picker interaction or RidgePath integration was manually verified in this pass.
+See [Terrain M3 architecture, performance, and acceptance](docs/TERRAIN_M3_0.5.0.md), [Terrain M2 workflow and development report](docs/TERRAIN_M2_0.4.0.md), [Terrain M1 version notes](docs/TERRAIN_M1_0.4.0.md), the historical [0.3 implementation report](docs/IMPLEMENTATION_0.3.0.md) and the [0.4.0 manual checklist](docs/MANUAL_TESTING.md).
 
 See [development roadmap](ROADMAP.md) and [geographic provider evaluation](docs/GEOGRAPHIC_PROVIDERS.md) for planned releases and future data sources.
 

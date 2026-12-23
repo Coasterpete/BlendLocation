@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
+from time import perf_counter
 from math import ceil, floor, hypot, isfinite
 from pathlib import Path
 import platform
@@ -12,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from .dem_http import RangeBudget, RangeFS, request
 from .imagery import check_cancel
 from .dem_base import DEMPlan, DEMProvider
-from .terrain import ElevationGrid, SourceInfo, TerrainLimits, plan_terrain
+from .terrain import DEFAULT_CHUNK_CELLS, ElevationGrid, SourceInfo, TerrainLimits, plan_terrain
 
 API = "https://tnmaccess.nationalmap.gov/api/v1/products"
 DATASETS = {"PROJECT": "Digital Elevation Model (DEM) 1 meter",
@@ -20,6 +21,8 @@ DATASETS = {"PROJECT": "Digital Elevation Model (DEM) 1 meter",
             "10M": "National Elevation Dataset (NED) 1/3 arc-second"}
 MAX_PRODUCTS = 32
 MAX_SOURCE_PIXELS = 4_000_000
+MAX_STREAM_SOURCE_PIXELS = 64_000_000
+RASTER_CACHE_BYTES = 16_000_000
 
 
 def dependencies():
@@ -254,29 +257,16 @@ def inspect_raster(src, product, area, datum_override="", unit_override=""):
     return record, to_native, to_geo, factor
 
 
-def _perimeter(area):
-    w, s, e, n = area.bounds
-    points = []
-    for i in range(65):
-        f = i / 64
-        points.extend(((w + (e-w)*f, s), (w + (e-w)*f, n), (w, s+(n-s)*f), (e, s+(n-s)*f)))
-    return zip(*points)
-
-
-def raster_grid(area, paths, sampling_m=10, limits=None, stop=None, progress=lambda done, total: None,
-                datum_override="", unit_override="", provider="local_geotiff", verify_only=False):
-    """Inspect all headers first, then read bounded native windows and mosaic.
-
-    Same-lattice neighbors share bilinear kernels. Other CRSs/lattices are sampled
-    independently; a seam without a complete kernel is rejected, never filled.
-    """
+def _raster_windows(plan, paths, regions, stop, progress, datum_override, unit_override, provider,
+                    streaming, verify_only=False, metadata=None, metrics=None):
+    """Open each selected raster once. Read a fresh mosaic with halo per region."""
     np, rasterio, _ = dependencies()
-    from rasterio.windows import Window
-    plan = plan_terrain(area, sampling_m, limits)
-    plan.enforce(single_mesh=True)
+    area = plan.area
     records, groups = [], []
+    metrics = metrics if metrics is not None else {}
     with ExitStack() as stack:
-        stack.enter_context(rasterio.Env(GDAL_CACHEMAX=16_000_000, GDAL_NUM_THREADS="1"))
+        stack.enter_context(rasterio.Env(GDAL_CACHEMAX=RASTER_CACHE_BYTES, GDAL_NUM_THREADS="1"))
+        started = perf_counter()
         for path, product, opener in paths:
             check_cancel(stop)
             kwargs = {"opener": opener} if opener else {}
@@ -299,96 +289,11 @@ def raster_grid(area, paths, sampling_m=10, limits=None, stop=None, progress=lam
             if group is None:
                 group = {"src": src, "forward": forward, "reverse": reverse, "members": []}
                 groups.append(group)
-                px, py = forward.transform(*_perimeter(area), errcheck=True)
-                inv = ~src.transform
-                coords = [inv * (x,y) for x,y in zip(px,py)]
-                group["left"], group["top"] = floor(min(p[0] for p in coords))-2, floor(min(p[1] for p in coords))-2
-                group["right"], group["bottom"] = ceil(max(p[0] for p in coords))+2, ceil(max(p[1] for p in coords))+2
             group["members"].append((src, record, unit))
         if not records:
             raise ValueError("No supported GeoTIFF DEM selected")
         if len({r["vertical_datum"] for r in records}) != 1:
             raise ValueError("Incompatible vertical datums; no verified datum conversion is available")
-        source_samples = sum((g["right"]-g["left"])*(g["bottom"]-g["top"]) for g in groups)
-        if source_samples > MAX_SOURCE_PIXELS:
-            raise ValueError("Native DEM windows exceed 4,000,000 support pixels; reduce the footprint")
-        plan.enforce(source_samples, single_mesh=True)
-        # All validation above is header-only. No raster window allocated yet.
-        for group in groups:
-            left, top, right, bottom = (group[k] for k in ("left", "top", "right", "bottom"))
-            mosaic = np.full((bottom-top, right-left), np.nan, dtype="float64")
-            group["data"] = mosaic
-            for src, record, unit in group["members"]:
-                check_cancel(stop)
-                dx, dy = ~group["src"].transform * (src.transform.c, src.transform.f)
-                dx, dy = round(dx), round(dy)
-                x0, y0, x1, y1 = max(left,dx), max(top,dy), min(right,dx+src.width), min(bottom,dy+src.height)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                # Reject pathological blocks that would decode an entire giant
-                # unchunked raster for one small window.
-                if max(h*w for h,w in src.block_shapes) > MAX_SOURCE_PIXELS:
-                    raise ValueError("DEM storage block exceeds decode budget; retile locally as a COG")
-                data = src.read(1, window=Window(x0-dx,y0-dy,x1-x0,y1-y0), masked=True, out_dtype="float64")
-                values = data.filled(np.nan)
-                values = (values * record["scale"] + record["offset"]) * unit
-                target = mosaic[y0-top:y1-top,x0-left:x1-left]
-                # Newest product first; valid older neighbors may fill NoData.
-                use = ~np.isfinite(target) & np.isfinite(values)
-                target[use] = values[use]
-            check_cancel(stop)
-        longitudes, latitudes = plan.coordinates()
-        elevations = None if verify_only else []
-        for j, latitude in enumerate(latitudes):
-            check_cancel(stop)
-            result = np.full(len(longitudes), np.nan)
-            for group in groups:
-                x, y = group["forward"].transform(longitudes, [latitude]*len(longitudes), errcheck=True)
-                inv = ~group["src"].transform
-                # Affine maps corners; bilinear values are at pixel centers.
-                c = inv.a*np.asarray(x)+inv.b*np.asarray(y)+inv.c-.5-group["left"]
-                r = inv.d*np.asarray(x)+inv.e*np.asarray(y)+inv.f-.5-group["top"]
-                ci, ri = np.floor(c).astype(int), np.floor(r).astype(int)
-                data = group["data"]
-                inside = (ci>=0)&(ri>=0)&(ci+1<data.shape[1])&(ri+1<data.shape[0])
-                indices = np.flatnonzero(inside & ~np.isfinite(result))
-                if not len(indices):
-                    continue
-                a,b = ci[indices],ri[indices]
-                fx,fy = c[indices]-a,r[indices]-b
-                samples = np.stack((data[b,a],data[b,a+1],data[b+1,a],data[b+1,a+1]))
-                weights = np.stack(((1-fx)*(1-fy),fx*(1-fy),(1-fx)*fy,fx*fy))
-                # Never normalize weights around NoData. Zero-weight pixels
-                # need not exist (floating coordinate noise tolerated at 1e-9).
-                valid = np.all(np.isfinite(samples) | (weights<1e-9),axis=0)
-                values = np.sum(np.where(weights<1e-9,0,samples)*weights,axis=0)
-                result[indices[valid]] = values[valid]
-            if not np.all(np.isfinite(result)):
-                raise CoverageError(Coverage("RASTER_GAP", "Raster coverage or NoData "
-                                             "prevents complete interpolation; reduce/move the footprint or select other DEMs"))
-            if elevations is not None:
-                elevations.append(result.tolist())
-            progress(j+1,len(latitudes))
-        # Verify native pixel coverage as well as output samples: a coarser mesh
-        # must not conceal holes in the source. Single-lattice mosaics cover
-        # adjacent rasters exactly; dissimilar-lattice mosaics must each be solid
-        # within their intersection (conservative rejection at incompatible seams).
-        w,s,e,n = area.bounds
-        for group in groups:
-            data = group["data"]
-            t = group["src"].transform
-            cols = np.arange(data.shape[1])+group["left"]+.5
-            for row in range(data.shape[0]):
-                check_cancel(stop)
-                bad = ~np.isfinite(data[row])
-                if not bad.any():
-                    continue
-                rr = row+group["top"]+.5
-                lon,lat = group["reverse"].transform(t.a*cols+t.b*rr+t.c,t.d*cols+t.e*rr+t.f,errcheck=True)
-                within = (lon>=w)&(lon<=e)&(lat>=s)&(lat<=n)
-                if np.any(bad & within):
-                    raise CoverageError(Coverage("NODATA", "Raster samples cover the output lattice, but native NoData "
-                                                 "inside the footprint prevents a complete import"))
         resolution = max(max(r["raster_spacing_xy_m"]) for r in records)
         project = provider == "usgs_3dep" and all(r["dataset"] == "PROJECT" for r in records)
         source = SourceInfo(native_resolution_m=resolution if project else None, vertical_datum=records[0]["vertical_datum"],
@@ -396,17 +301,191 @@ def raster_grid(area, paths, sampling_m=10, limits=None, stop=None, progress=lam
                             horizontal_crs="; ".join(sorted({r["horizontal_crs"] for r in records})), products=tuple(records),
                             raster_spacing_m=resolution,
                             upstream_detail="USGS project 1 m product" if project else "Upstream detail unverified")
-        if verify_only:
-            return source
         sx, sy = plan.spacing
         notices = (f"Delivered raster spacing up to {resolution:.3f} m; mesh {sx:.3f} × {sy:.3f} m "
-                   f"(requested {sampling_m:g} m); bilinear resampling",
+                   f"(requested {plan.requested_spacing_m:g} m); bilinear resampling",
                    f"Vertical datum: {source.vertical_datum}; elevations converted to meters; no vertical datum transformation",
                    "Project seams and WGS84 local-coordinate approximation are not survey-grade alignment")
-        grid = ElevationGrid(longitudes,latitudes,elevations,provider,source=source,
-                             requested_spacing_m=sampling_m,resampled=True,notices=notices)
-        grid.validate()
-        return grid
+        if metadata:
+            source, notices = metadata(source, notices)
+        metrics["raster_headers"] = perf_counter() - started
+        for index, (chunk, region) in enumerate(regions, 1):
+            check_cancel(stop)
+            longitudes, latitudes = plan.coordinates(region)
+            elevations = None if verify_only else np.empty((len(latitudes), len(longitudes)), dtype="float64")
+            _read_region(np, groups, longitudes, latitudes, elevations, plan, streaming, stop,
+                         None if streaming else progress, metrics)
+            if streaming:
+                progress(index, plan.chunk_count)
+            if verify_only:
+                yield chunk, source
+            else:
+                yield chunk, ElevationGrid(longitudes, latitudes, elevations, provider, source=source,
+                                           requested_spacing_m=plan.requested_spacing_m, resampled=True,
+                                           notices=notices)
+            del elevations
+
+
+def _read_region(np, groups, longitudes, latitudes, output, plan, streaming, stop, progress, metrics):
+    check_cancel(stop)
+    started = perf_counter()
+    bounds = (longitudes[0], latitudes[-1], longitudes[-1], latitudes[0])
+    windows = [_native_window(group, bounds) for group in groups]
+    samples = sum((right-left)*(bottom-top) for left, top, right, bottom in windows)
+    workspace = RASTER_CACHE_BYTES + samples * 58
+    metrics["source_window_planning"] = metrics.get("source_window_planning", 0) + perf_counter() - started
+    if streaming and (samples > MAX_SOURCE_PIXELS or plan.streaming_memory_mb(workspace) > plan.limits.max_memory_mb):
+        # Fine rasters under coarse meshes can need more support than one mesh
+        # chunk's nominal window. Split I/O, keeping the same global vertices.
+        columns, rows = len(longitudes), len(latitudes)
+        if columns > 2 and (columns * plan.spacing[0] >= rows * plan.spacing[1] or rows <= 2):
+            middle = columns // 2
+            _read_region(np, groups, longitudes[:middle+1], latitudes,
+                         None if output is None else output[:, :middle+1], plan, streaming, stop, progress, metrics)
+            _read_region(np, groups, longitudes[middle:], latitudes,
+                         None if output is None else output[:, middle:], plan, streaming, stop, progress, metrics)
+            return
+        if rows > 2:
+            middle = rows // 2
+            _read_region(np, groups, longitudes, latitudes[:middle+1],
+                         None if output is None else output[:middle+1], plan, streaming, stop, progress, metrics)
+            _read_region(np, groups, longitudes, latitudes[middle:],
+                         None if output is None else output[middle:], plan, streaming, stop, progress, metrics)
+            return
+    if samples > MAX_SOURCE_PIXELS:
+        raise ValueError("Native DEM windows exceed 4,000,000 support pixels; reduce the footprint or use a coarser source")
+    if streaming:
+        plan.enforce_streaming(workspace)
+        total = metrics.get("native_support_pixel_visits", 0) + samples
+        if total > MAX_STREAM_SOURCE_PIXELS:
+            raise ValueError("DEM exceeds the 64,000,000 native pixel visit budget; reduce the footprint")
+        metrics["native_support_pixel_visits"] = total
+        metrics["peak_provider_workspace_mb"] = max(metrics.get("peak_provider_workspace_mb", 0), workspace / 1_000_000)
+    else:
+        plan.enforce(samples, single_mesh=True)
+    started = perf_counter()
+    mosaics = [_read_window(np, group, window, stop) for group, window in zip(groups, windows)]
+    metrics["raster_decode"] = metrics.get("raster_decode", 0) + perf_counter() - started
+    _interpolate_window(np, groups, windows, mosaics, longitudes, latitudes, stop, progress, output, metrics)
+    started = perf_counter()
+    _validate_native(np, groups, windows, mosaics, bounds, stop)
+    metrics["native_validation"] = metrics.get("native_validation", 0) + perf_counter() - started
+
+
+def _native_window(group, bounds):
+    w, s, e, n = bounds
+    steps = [i / 64 for i in range(65)]
+    horizontal = [w + (e-w)*step for step in steps]
+    vertical = [s + (n-s)*step for step in steps]
+    x, y = group["forward"].transform(horizontal * 2 + [w]*65 + [e]*65,
+                                      [s]*65 + [n]*65 + vertical * 2, errcheck=True)
+    inv = ~group["src"].transform
+    columns = [inv.a*a + inv.b*b + inv.c for a, b in zip(x, y)]
+    rows = [inv.d*a + inv.e*b + inv.f for a, b in zip(x, y)]
+    return floor(min(columns))-2, floor(min(rows))-2, ceil(max(columns))+2, ceil(max(rows))+2
+
+
+def _read_window(np, group, window, stop):
+    from rasterio.windows import Window
+    left, top, right, bottom = window
+    mosaic = np.full((bottom-top, right-left), np.nan, dtype="float64")
+    for src, record, unit in group["members"]:
+        check_cancel(stop)
+        dx, dy = ~group["src"].transform * (src.transform.c, src.transform.f)
+        dx, dy = round(dx), round(dy)
+        x0, y0, x1, y1 = max(left,dx), max(top,dy), min(right,dx+src.width), min(bottom,dy+src.height)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        if max(h*w for h,w in src.block_shapes) > MAX_SOURCE_PIXELS:
+            raise ValueError("DEM storage block exceeds decode budget; retile locally as a COG")
+        data = src.read(1, window=Window(x0-dx,y0-dy,x1-x0,y1-y0), masked=True, out_dtype="float64")
+        values = (data.filled(np.nan) * record["scale"] + record["offset"]) * unit
+        target = mosaic[y0-top:y1-top,x0-left:x1-left]
+        # Newest product first; valid older neighbors may fill NoData.
+        use = ~np.isfinite(target) & np.isfinite(values)
+        target[use] = values[use]
+    return mosaic
+
+
+def _interpolate_window(np, groups, windows, mosaics, longitudes, latitudes, stop, progress,
+                        elevations, metrics):
+    # Fixed-size row batches limit CRS scratch data and give cancellation points.
+    for start in range(0, len(latitudes), 16):
+        check_cancel(stop)
+        batch = latitudes[start:start+16]
+        lon = np.tile(longitudes, len(batch))
+        lat = np.repeat(batch, len(longitudes))
+        result = np.full(len(lon), np.nan)
+        for group, (left, top, _, _), data in zip(groups, windows, mosaics):
+            started = perf_counter()
+            x, y = group["forward"].transform(lon, lat, errcheck=True)
+            metrics["crs"] = metrics.get("crs", 0) + perf_counter() - started
+            started = perf_counter()
+            inv = ~group["src"].transform
+            # Work in global pixel indices to keep weights invariant across windows.
+            c = inv.a*x + inv.b*y + inv.c - .5
+            r = inv.d*x + inv.e*y + inv.f - .5
+            ci, ri = np.floor(c).astype(int), np.floor(r).astype(int)
+            inside = (ci>=left)&(ri>=top)&(ci+1<left+data.shape[1])&(ri+1<top+data.shape[0])
+            indices = np.flatnonzero(inside & ~np.isfinite(result))
+            a, b = ci[indices]-left, ri[indices]-top
+            fx, fy = c[indices]-ci[indices], r[indices]-ri[indices]
+            samples = np.stack((data[b,a],data[b,a+1],data[b+1,a],data[b+1,a+1]))
+            weights = np.stack(((1-fx)*(1-fy),fx*(1-fy),(1-fx)*fy,fx*fy))
+            # No normalization around NoData, including across mosaic seams.
+            valid = np.all(np.isfinite(samples) | (weights<1e-9),axis=0)
+            values = np.sum(np.where(weights<1e-9,0,samples)*weights,axis=0)
+            result[indices[valid]] = values[valid]
+            metrics["interpolation"] = metrics.get("interpolation", 0) + perf_counter() - started
+        if not np.all(np.isfinite(result)):
+            raise CoverageError(Coverage("RASTER_GAP", "Raster coverage or NoData "
+                                         "prevents complete interpolation; reduce/move the footprint or select other DEMs"))
+        if elevations is not None:
+            elevations[start:start+len(batch)] = result.reshape(len(batch), len(longitudes))
+        if progress is not None:
+            progress(start + len(batch), len(latitudes))
+
+
+def _validate_native(np, groups, windows, mosaics, bounds, stop):
+    # Coarse output must not conceal source holes. Incompatible lattices
+    # retain the established conservative native-coverage rule.
+    w, s, e, n = bounds
+    for group, (left, top, _, _), data in zip(groups, windows, mosaics):
+        t = group["src"].transform
+        for row in range(data.shape[0]):
+            check_cancel(stop)
+            bad = np.flatnonzero(~np.isfinite(data[row]))
+            if not len(bad):
+                continue
+            cols, rr = bad + left + .5, row + top + .5
+            lon, lat = group["reverse"].transform(t.a*cols+t.b*rr+t.c,t.d*cols+t.e*rr+t.f,errcheck=True)
+            if np.any((lon>=w)&(lon<=e)&(lat>=s)&(lat<=n)):
+                raise CoverageError(Coverage("NODATA", "Raster samples cover the output lattice, but native NoData "
+                                             "inside the footprint prevents a complete import"))
+
+
+def raster_grid(area, paths, sampling_m=10, limits=None, stop=None, progress=lambda done, total: None,
+                datum_override="", unit_override="", provider="local_geotiff", verify_only=False):
+    """Compatibility API for consumers of a single, bounded elevation grid."""
+    plan = plan_terrain(area, sampling_m, limits)
+    plan.enforce(single_mesh=True)
+    with ExitStack() as stack:
+        windows = _raster_windows(plan, paths, [(None, None)], stop, progress, datum_override,
+                                  unit_override, provider, False, verify_only)
+        stack.callback(windows.close)
+        _, result = next(windows)
+        if not verify_only:
+            result.elevations = result.elevations.tolist()
+            result.validate()
+        return result
+
+
+def _stream_raster(plan, paths, progress, stop, datum="", unit="", provider="local_geotiff",
+                   metadata=None, verify_only=False, metrics=None):
+    plan.enforce_streaming(RASTER_CACHE_BYTES)
+    regions = ((chunk, plan.halo(chunk)) for chunk in plan.chunks())
+    yield from _raster_windows(plan, paths, regions, stop, progress, datum, unit,
+                               provider, True, verify_only, metadata, metrics)
 
 
 class USGS3DEPProvider(DEMProvider):
@@ -421,12 +500,12 @@ class USGS3DEPProvider(DEMProvider):
     @classmethod
     def from_options(cls, options):
         return cls(Path(options["cache_dir"])/"usgs_3dep",options["sampling_m"],options.get("usgs_dataset","PROJECT"),
-                   TerrainLimits(options.get("max_terrain_vertices",1_100_000),options.get("terrain_memory_mb",1024)))
+                   TerrainLimits(options.get("max_terrain_vertices",1_100_000), options.get("terrain_memory_mb",1024),
+                                 options.get("chunk_cells", DEFAULT_CHUNK_CELLS)))
 
     def plan(self, area):
-        plan = plan_terrain(area,self.sampling_m,self.limits)
-        plan.enforce(single_mesh=True)
-        return DEMPlan(plan.vertex_count,SourceInfo(description="USGS catalog/raster validation pending"))
+        area.validate()
+        return DEMPlan(0,SourceInfo(description="USGS catalog/raster validation pending"))
 
     def _paths(self, area, stop):
         coverage = discover(area,self.dataset,stop)
@@ -443,37 +522,60 @@ class USGS3DEPProvider(DEMProvider):
         budget = RangeBudget()
         return [(p.url,p,RangeFS(p.url,self.cache_dir,stop,budget)) for p in selected.values()]
 
+    def _metadata(self, source, notices):
+        if self.dataset != "10M" and not all(.99 <= axis <= 1.01 for product in source.products
+                                             for axis in product["raster_spacing_xy_m"]):
+            raise ValueError("Selected 1 m catalog product does not have verified 1 m delivered raster spacing")
+        if self.dataset == "S1M":
+            lineage = "S1M may contain lower-resolution backfill and blending; spatial lineage unverified"
+            source = replace(source, native_resolution_m=None, tile_spacing_m=source.raster_spacing_m,
+                             description="USGS S1M 1 m delivered raster grid", upstream_detail=lineage)
+            notices += (lineage,)
+        elif self.dataset == "10M":
+            lineage = "Seamless 1/3 arc-second product; upstream source detail varies"
+            source = replace(source, upstream_detail=lineage)
+            notices += (lineage,)
+        return source, notices
+
     def _read(self, area, progress, stop, verify_only):
         self.plan(area)
+        plan_terrain(area, self.sampling_m, self.limits).enforce(single_mesh=True)
         _, rasterio, pyproj = dependencies()
         check_cancel(stop)
-        progress(0,1)
+        progress(0, 1)
         try:
-            result = raster_grid(area,self._paths(area,stop),self.sampling_m,self.limits,stop,progress,
+            result = raster_grid(area, self._paths(area, stop), self.sampling_m, self.limits, stop, progress,
                                  provider=self.id, verify_only=verify_only)
-            source = result if verify_only else result.source
-            if self.dataset != "10M" and not all(.99 <= axis <= 1.01 for product in source.products
-                                                   for axis in product["raster_spacing_xy_m"]):
-                raise ValueError("Selected 1 m catalog product does not have verified 1 m delivered raster spacing")
-            notices = () if verify_only else result.notices
-            if self.dataset == "S1M":
-                # USGS explicitly permits 1/9- or 1/3-arc-second backfill in S1M.
-                # Without reading its spatial lineage GeoPackage, the 1m grid
-                # cannot prove native 1m input detail throughout this site.
-                lineage = "S1M may contain lower-resolution backfill and blending; spatial lineage unverified"
-                source = replace(source, native_resolution_m=None, tile_spacing_m=source.raster_spacing_m,
-                                 description="USGS S1M 1 m delivered raster grid", upstream_detail=lineage)
-                notices += (lineage,)
-            elif self.dataset == "10M":
-                lineage = "Seamless 1/3 arc-second product; upstream source detail varies"
-                source = replace(source, upstream_detail=lineage)
-                notices += (lineage,)
-            return source if verify_only else replace(result, source=source, notices=notices)
+            if verify_only:
+                return self._metadata(result, ())[0]
+            source, notices = self._metadata(result.source, result.notices)
+            return replace(result, source=source, notices=notices)
         except (pyproj.exceptions.ProjError, rasterio.errors.CRSError) as exc:
             check_cancel(stop)
             raise ValueError(f"Could not transform the DEM horizontal CRS: {exc}") from exc
         except Exception:
-            check_cancel(stop)  # GDAL may translate an opener cancellation exception
+            check_cancel(stop)
+            raise
+
+    def stream_workspace(self, plan):
+        return RASTER_CACHE_BYTES
+
+    def iter_windows(self, plan, progress=lambda done, total: None, stop=None, *, metrics=None, verify_only=False):
+        _, rasterio, pyproj = dependencies()
+        check_cancel(stop)
+        progress(0, plan.chunk_count)
+        started = perf_counter()
+        paths = self._paths(plan.area, stop)
+        if metrics is not None:
+            metrics["discovery"] = perf_counter() - started
+        try:
+            yield from _stream_raster(plan, paths, progress, stop, provider=self.id, metadata=self._metadata,
+                                      verify_only=verify_only, metrics=metrics)
+        except (pyproj.exceptions.ProjError, rasterio.errors.CRSError) as exc:
+            check_cancel(stop)
+            raise ValueError(f"Could not transform the DEM horizontal CRS: {exc}") from exc
+        except Exception:
+            check_cancel(stop)
             raise
 
     def fetch(self, area, progress=lambda done,total:None, stop=None):
@@ -483,7 +585,10 @@ class USGS3DEPProvider(DEMProvider):
         try:
             # Validate native coverage and all output kernels without storing a
             # second mesh-sized grid. Import revalidates and can reuse the bytes.
-            source = self._read(area, lambda done, total: None, stop, verify_only=True)
+            plan = plan_terrain(area, self.sampling_m, self.limits)
+            source = None
+            for _, source in self.iter_windows(plan, stop=stop, verify_only=True):
+                pass
             label = {"PROJECT": ("NATIVE_1M", "Native 1-meter DEM available"),
                      "S1M": ("GRID", "S1M delivered raster coverage verified; native input detail unverified"),
                      "10M": ("VERIFIED_LOWER", "Lower-resolution 1/3 arc-second raster coverage verified")}
@@ -505,18 +610,18 @@ class LocalGeoTIFFProvider(DEMProvider):
     def from_options(cls, options):
         return cls(options.get("local_dem",""),options["sampling_m"],options.get("dem_vertical_datum",""),
                    options.get("dem_elevation_unit",""),
-                   TerrainLimits(options.get("max_terrain_vertices",1_100_000),options.get("terrain_memory_mb",1024)))
+                   TerrainLimits(options.get("max_terrain_vertices",1_100_000), options.get("terrain_memory_mb",1024),
+                                 options.get("chunk_cells", DEFAULT_CHUNK_CELLS)))
 
     def __init__(self, paths, sampling_m=10, vertical_datum="", elevation_unit="", limits=None):
         self.paths = [Path(p.strip()) for p in paths.split("|") if p.strip()]
         self.sampling_m,self.datum,self.unit,self.limits = sampling_m,vertical_datum,elevation_unit,limits
 
     def plan(self, area):
-        plan = plan_terrain(area,self.sampling_m,self.limits)
-        plan.enforce(single_mesh=True)
+        area.validate()
         if not self.paths or len(self.paths)>MAX_PRODUCTS or any(not p.is_file() for p in self.paths):
             raise ValueError("Choose up to 32 existing local GeoTIFFs (separate adjacent paths with |)")
-        return DEMPlan(plan.vertex_count,SourceInfo(description="Local GeoTIFF metadata pending inspection"))
+        return DEMPlan(0,SourceInfo(description="Local GeoTIFF metadata pending inspection"))
 
     def fetch(self, area, progress=lambda done,total:None, stop=None):
         self.plan(area)
@@ -524,5 +629,18 @@ class LocalGeoTIFFProvider(DEMProvider):
         try:
             return raster_grid(area,[(p,None,None) for p in self.paths],self.sampling_m,self.limits,stop,progress,
                                self.datum,self.unit,self.id)
+        except (pyproj.exceptions.ProjError, rasterio.errors.CRSError) as exc:
+            raise ValueError(f"Could not transform the DEM horizontal CRS: {exc}") from exc
+
+    def stream_workspace(self, plan):
+        self.plan(plan.area)
+        return RASTER_CACHE_BYTES
+
+    def iter_windows(self, plan, progress=lambda done, total: None, stop=None, *, metrics=None):
+        self.plan(plan.area)
+        _, rasterio, pyproj = dependencies()
+        try:
+            yield from _stream_raster(plan, [(p, None, None) for p in self.paths], progress, stop,
+                                      self.datum, self.unit, self.id, metrics=metrics)
         except (pyproj.exceptions.ProjError, rasterio.errors.CRSError) as exc:
             raise ValueError(f"Could not transform the DEM horizontal CRS: {exc}") from exc

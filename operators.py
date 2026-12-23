@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import queue
 import threading
+from time import monotonic
 from urllib.parse import urlencode
 
 import bpy
@@ -15,8 +16,10 @@ from .geo import Area
 from .imagery import Cancelled, SITE_PROVIDERS, check_cancel
 from .map_imagery import cache_root
 from . import sites
-from .site_tools import FEET_PER_METER, contour_segments, distance_measurements, polygon_measurements
-from .terrain import SAMPLING_ITEMS, DEFAULT_SAMPLING_M, MAX_SINGLE_MESH_VERTICES
+from .site_tools import FEET_PER_METER, distance_measurements, polygon_measurements
+from .terrain_access import SiteSurface
+from .terrain import (SAMPLING_ITEMS, DEFAULT_SAMPLING_M, DEFAULT_SITE_VERTICES,
+                      MAX_SITE_VERTICES, DEFAULT_SITE_MEMORY_MB)
 from .providers import provider_from_options
 
 ACTIVE_JOB = None
@@ -53,10 +56,12 @@ class BlendLocationSettings(bpy.types.PropertyGroup):
     sampling_m: EnumProperty(name="Requested sampling", items=[
         (*item, {"10": 0, "25": 1, "90": 2, "1": 3, "2": 4, "5": 5}[item[0]])
         for item in SAMPLING_ITEMS], default=str(DEFAULT_SAMPLING_M))
-    max_terrain_vertices: IntProperty(name="Terrain vertex budget", default=MAX_SINGLE_MESH_VERTICES,
-        min=4, max=MAX_SINGLE_MESH_VERTICES, description="M1 single-mesh safety ceiling; requests above the budget fail")
-    terrain_memory_mb: IntProperty(name="Terrain memory budget (MB)", default=1024, min=64, max=16384,
+    max_terrain_vertices: IntProperty(name="Terrain vertex budget", default=DEFAULT_SITE_VERTICES,
+        min=4, max=MAX_SITE_VERTICES, description="Includes duplicate vertices at shared chunk edges")
+    terrain_memory_mb: IntProperty(name="Terrain memory budget (MB)", default=DEFAULT_SITE_MEMORY_MB, min=64, max=16384,
         description="Planning estimate; excludes existing scene, undo and imagery")
+    terrain_chunk_cells: EnumProperty(name="Chunk size", items=[(str(size), f"{size} × {size} cells", "")
+        for size in (128, 256, 512)], default="256")
     max_dem_tiles: IntProperty(name="DEM tile budget", default=64, min=1, max=256)
     imagery_provider: EnumProperty(name="Site imagery", items=[
         ("NONE", "DEM only", "Terrain without imagery, anywhere DEM is available", 0),
@@ -105,8 +110,10 @@ def options_from_settings(settings):
         raise ValueError("Choose a cache directory before acquiring geographic data")
     return {"provider": settings.provider, "sampling_m": float(settings.sampling_m),
             "max_terrain_vertices": settings.max_terrain_vertices, "terrain_memory_mb": settings.terrain_memory_mb,
+            "chunk_cells": int(settings.terrain_chunk_cells),
             "max_dem_tiles": settings.max_dem_tiles,
-            "usgs_dataset": settings.usgs_dataset, "local_dem": settings.local_dem,
+            "usgs_dataset": settings.usgs_dataset, "local_dem": "|".join(
+                bpy.path.abspath(path.strip()) for path in settings.local_dem.split("|") if path.strip()),
             "dem_vertical_datum": settings.dem_vertical_datum,
             "dem_elevation_unit": "" if settings.dem_elevation_unit == "AUTO" else settings.dem_elevation_unit,
             "imagery_provider": settings.imagery_provider, "imagery_quality": settings.imagery_quality,
@@ -118,13 +125,42 @@ def options_from_settings(settings):
 
 def dem_coverage_key(area, options):
     return json.dumps([area.bounds, options.get("usgs_dataset", "PROJECT"), options["sampling_m"],
-                       options.get("max_terrain_vertices"), options.get("terrain_memory_mb")])
+                       options.get("max_terrain_vertices"), options.get("terrain_memory_mb"), options.get("chunk_cells")])
+
+
+class AcquisitionResults(queue.Queue):
+    """Own queued spools until the main thread consumes them or closes the job."""
+    def __init__(self, mode):
+        super().__init__()
+        self.mode = mode
+        self.handoff = threading.Lock()
+        self.closed = False
+
+    def release(self, result):
+        if self.mode in {"IMPORT", "TERRAIN"} and result[0] is not None:
+            result[0].close()
+
+    def send(self, kind, payload):
+        with self.handoff:
+            if not self.closed:
+                self.put((kind, payload))
+                return
+        if kind == "done":
+            self.release(payload)
+
+    def close(self):
+        with self.handoff:
+            self.closed = True
+        while not self.empty():
+            kind, payload = self.get_nowait()
+            if kind == "done":
+                self.release(payload)
 
 
 def _worker(results, area, options, mode, stop):
     try:
         if mode == "DEM_COVERAGE":
-            results.put(("progress", (.02, "Checking USGS coverage, native metadata and NoData…")))
+            results.send("progress", (.02, "Checking USGS coverage, native metadata and NoData…"))
             result = provider_from_options(options).check_coverage(area, stop)
         elif mode == "COVERAGE":
             provider = SITE_PROVIDERS[options["imagery_provider"]](Path(options["cache_dir"]) / "site_imagery" / options["imagery_provider"].lower())
@@ -140,17 +176,17 @@ def _worker(results, area, options, mode, stop):
             result = (f"{count} catalog footprint(s) intersect Location; pixel coverage checked on import" if count
                       else "No catalog coverage; choose DEM only or local imagery")
         else:
-            result = acquire(area, options, mode, lambda fraction, message: results.put(("progress", (fraction, message))), stop)
-        check_cancel(stop)
-        results.put(("done", result))
+            result = acquire(area, options, mode, lambda fraction, message: results.send("progress", (fraction, message)),
+                             stop, streaming=True)
+        results.send("done", result)
     except Exception as exc:
-        results.put(("cancelled" if isinstance(exc, Cancelled) else "error", str(exc)))
+        results.send("cancelled" if isinstance(exc, Cancelled) else "error", str(exc))
 
 
 class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
     bl_idname = "blendlocation.import_terrain"
     bl_label = "Create Geographic Site"
-    bl_description = "Acquire a complete site; Esc cancels before scene data is committed"
+    bl_description = "Acquire and prepare a complete site. Escape cancels before publication"
     bl_options = {"REGISTER", "UNDO"}
     mode: EnumProperty(items=[("IMPORT", "Create site", ""), ("TERRAIN", "Update terrain", ""),
                               ("IMAGERY", "Update imagery", ""), ("COVERAGE", "Check coverage", ""),
@@ -169,11 +205,13 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         self.area.validate()
         if abs(context.scene.unit_settings.scale_length - 1) > 1e-6:
             raise ValueError("BlendLocation uses 1 Blender unit = 1 meter; set Scene Units > Unit Scale to 1")
-        if self.target:
-            sites.terrain_for_site(self.target)
+        if self.target and not sites.terrain_objects(self.target):
+            raise ValueError("Site has no tagged terrain mesh")
         self.acquisition_options = options_from_settings(settings)
         if self.mode in {"IMPORT", "TERRAIN"}:
-            terrain_preflight(self.area, self.acquisition_options)
+            terrain_preflight(self.area, self.acquisition_options, streaming=True)
+        if self.mode == "TERRAIN" and self.target.get("imagery_asset"):
+            self.acquisition_options["terrain_asset"] = sites.stored_asset(self.target)
         if self.mode == "DEM_COVERAGE" and settings.provider != "USGS":
             raise ValueError("Native DEM availability checks apply to USGS 3DEP")
         network = ((self.mode in {"IMPORT", "TERRAIN", "DEM_COVERAGE"} and settings.provider in {"MAPZEN", "USGS"}) or
@@ -182,7 +220,8 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
             raise ValueError("Coverage checks apply to USGS and Ohio imagery")
         if network and not bpy.app.online_access:
             raise ValueError("Blender online access is disabled; enable it or use offline sources")
-        self.stop, self.results, self.scene = threading.Event(), queue.Queue(), context.scene
+        self.stop, self.results, self.scene = threading.Event(), AcquisitionResults(self.mode), context.scene
+        self.transaction = None
         settings.progress, settings.status = 0, "Starting acquisition…"
 
     def _commit(self, context, result):
@@ -194,32 +233,37 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         if self.mode == "COVERAGE":
             self.scene.blendlocation.coverage_status = result
             return result
-        if context.scene != self.scene:
-            raise ValueError("Scene changed during import; retry in the intended scene")
-        grid, asset = result
-        if self.mode == "IMPORT":
-            self.target = sites.create_site(context, self.area, grid, asset, self.acquisition_options["pack_imagery"], self.acquisition_options["site_name"])
-        else:
-            if self.target not in sites.all_sites(context.scene):
-                raise ValueError("Target site was removed during acquisition")
-            if self.mode == "TERRAIN":
-                sites.replace_terrain(self.target, grid)
-            else:
-                sites.replace_imagery(self.target, asset, self.acquisition_options["pack_imagery"])
-        if asset:
-            self.scene.blendlocation.coverage_status = f"Imagery covers {asset.metadata.get('coverage_fraction', 1):.1%} of pixels"
-        notice = " · ".join(grid.notices) if grid else ""
-        return f"{self.mode.title()} complete · {self.target.name}" + (f" · {notice}" if notice else "")
+        spool, asset = result
+        try:
+            if context.scene != self.scene:
+                raise ValueError("Scene changed during import; retry in the intended scene")
+            self.transaction = sites.SiteTransaction(self.area, self.mode, self.target, spool, asset,
+                                                     self.acquisition_options["pack_imagery"], self.acquisition_options["site_name"])
+        except BaseException:
+            if spool is not None:
+                spool.close()
+            raise
+        return None
 
     def execute(self, context):
         try:
             self._prepare(context)
             _worker(self.results, self.area, self.acquisition_options, self.mode, self.stop)
-            return self._consume(context)
+            result = self._consume(context)
+            while result == {"RUNNING_MODAL"}:
+                result = self._consume(context)
+            return result
         except Exception as exc:
             context.scene.blendlocation.status = str(exc)
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        finally:
+            try:
+                if hasattr(self, "results"):
+                    self.results.close()
+            finally:
+                if getattr(self, "transaction", None) is not None:
+                    self.transaction.close()
 
     def invoke(self, context, event):
         global ACTIVE_JOB
@@ -231,7 +275,8 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         self.worker = threading.Thread(target=_worker, args=(self.results, self.area, self.acquisition_options, self.mode, self.stop), daemon=True)
         self.worker.start()
         self.wm = context.window_manager
-        self.timer = self.wm.event_timer_add(.1, window=context.window)
+        self.timer = self.wm.event_timer_add(.05, window=context.window)
+        self.last_step = 0
         self.wm.progress_begin(0, 100)
         self.closed = False
         ACTIVE_JOB = self
@@ -240,6 +285,31 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
 
     def _consume(self, context):
         settings = self.scene.blendlocation
+        if self.transaction is not None:
+            try:
+                check_cancel(self.stop)
+                if context.scene != self.scene:
+                    raise ValueError("Scene changed during import; retry in the intended scene")
+                job = self.transaction
+                if job.step(context):
+                    settings.progress = job.completed / job.steps
+                    settings.status = f"Blender commit {job.completed}/{job.steps}"
+                    return {"RUNNING_MODAL"}
+                if job.asset:
+                    settings.coverage_status = f"Imagery covers {job.asset.metadata.get('coverage_fraction', 1):.1%} of pixels"
+                notices = job.spool.info[-1] if job.spool else ()
+                archive = " · Previous terrain archived" if job.archive else ""
+                settings.status = " · ".join((f"{self.mode.title()} complete · {job.site.name}{archive}", *notices))
+                settings.progress = 1
+                self.report({"INFO"}, settings.status)
+                return {"FINISHED"}
+            except Cancelled:
+                settings.status = "Operation cancelled; scene preserved"
+                return {"CANCELLED"}
+            except Exception as exc:
+                settings.status = str(exc)
+                self.report({"ERROR"}, settings.status)
+                return {"CANCELLED"}
         while not self.results.empty():
             kind, payload = self.results.get_nowait()
             if kind == "progress":
@@ -247,12 +317,18 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
                 continue
             if kind == "done" and not self.stop.is_set():
                 try:
-                    settings.status = self._commit(context, payload)
+                    status = self._commit(context, payload)
+                    if self.transaction is not None:
+                        settings.progress, settings.status = 0, "Acquisition complete · starting Blender commit"
+                        return {"RUNNING_MODAL"}
+                    settings.status = status
                     settings.progress = 1
                     self.report({"INFO"}, settings.status)
                     return {"FINISHED"}
                 except Exception as exc:
                     kind, payload = "error", str(exc)
+            elif kind == "done":
+                self.results.release(payload)
             settings.status = "Operation cancelled; scene preserved" if self.stop.is_set() or kind == "cancelled" else payload
             self.report({"WARNING"} if kind == "cancelled" or self.stop.is_set() else {"ERROR"}, settings.status)
             return {"CANCELLED"}
@@ -263,12 +339,20 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
             return {"CANCELLED"}
         if event.type == "ESC":
             self.stop.set()
-            self.scene.blendlocation.status = "Cancelling… waiting for bounded request"
-        if event.type == "TIMER":
-            result = self._consume(context)
+            self.scene.blendlocation.status = "Cancelling…"
+            return {"RUNNING_MODAL"}
+        if event.type == "TIMER" and monotonic() - self.last_step >= .04:
+            self.last_step = monotonic()
+            try:
+                result = self._consume(context)
+            except ReferenceError:
+                self.stop.set()
+                self._cleanup()
+                return {"CANCELLED"}
             self.wm.progress_update(self.scene.blendlocation.progress * 100)
-            for area in context.screen.areas:
-                area.tag_redraw()
+            if context.screen:
+                for area in context.screen.areas:
+                    area.tag_redraw()
             if result != {"RUNNING_MODAL"}:
                 self._cleanup()
                 return result
@@ -279,9 +363,17 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
         if self.closed:
             return
         self.closed = True
-        self.wm.event_timer_remove(self.timer)
-        self.wm.progress_end()
         ACTIVE_JOB = None
+        self.stop.set()
+        try:
+            self.wm.event_timer_remove(self.timer)
+            self.wm.progress_end()
+        finally:
+            try:
+                self.results.close()
+            finally:
+                if self.transaction is not None:
+                    self.transaction.close()
 
     def cancel(self, context):
         self.stop.set()
@@ -290,12 +382,12 @@ class BLENDLOCATION_OT_import_terrain(bpy.types.Operator):
 
 class BLENDLOCATION_OT_cancel_job(bpy.types.Operator):
     bl_idname = "blendlocation.cancel_job"
-    bl_label = "Cancel Acquisition"
+    bl_label = "Cancel Import"
 
     def execute(self, context):
         if ACTIVE_JOB:
             ACTIVE_JOB.stop.set()
-            context.scene.blendlocation.status = "Cancelling… waiting for bounded request"
+            context.scene.blendlocation.status = "Cancelling…"
         return {"FINISHED"}
 
 
@@ -317,23 +409,27 @@ class BLENDLOCATION_OT_manage_site(SiteOperator, bpy.types.Operator):
     def execute(self, context):
         try:
             site, settings = sites.active_site(context), context.scene.blendlocation
-            terrain = sites.terrain_for_site(site)
+            terrains = sites.terrain_objects(site)
+            if not terrains:
+                raise ValueError("Site has no tagged terrain mesh")
             if self.action == "SELECT":
-                for selected in context.selected_objects:
-                    selected.select_set(False)
-                terrain.select_set(True)
-                context.view_layer.objects.active = terrain
+                sites._select_terrain(context, terrains)
             elif self.action == "RENAME":
                 if not settings.site_name.strip():
                     raise ValueError("Enter a site name")
                 site.name = settings.site_name.strip()
-                terrain["blendlocation_site"] = site.name
+                for terrain in terrains:
+                    terrain["blendlocation_site"] = site.name
             elif self.action == "TERRAIN":
-                terrain.hide_set(not terrain.hide_get())
-                terrain.hide_render = terrain.hide_get()
+                visible = not site.get("terrain_visible", not terrains[0].hide_get())
+                for terrain in terrains:
+                    terrain.hide_viewport = False
+                    terrain.hide_set(not visible)
+                    terrain.hide_render = not visible
+                site["terrain_visible"] = visible
             elif self.action == "IMAGERY":
                 visible = not site.get("imagery_visible", True)
-                for material in terrain.data.materials:
+                for material in {material for terrain in terrains for material in terrain.data.materials}:
                     if material and material.get("blendlocation_imagery"):
                         material.node_tree.nodes["BlendLocation display"].inputs[0].default_value = int(visible)
                 site["imagery_visible"] = visible
@@ -349,7 +445,7 @@ class BLENDLOCATION_OT_manage_site(SiteOperator, bpy.types.Operator):
                     if not selected.get("blendlocation_role") and selected.name not in destination.objects:
                         destination.objects.link(selected)
             elif self.action == "PACK":
-                for material in terrain.data.materials:
+                for material in {material for terrain in terrains for material in terrain.data.materials}:
                     if material and material.get("blendlocation_imagery"):
                         for node in material.node_tree.nodes:
                             if node.type == "TEX_IMAGE" and node.image:
@@ -422,7 +518,7 @@ class BLENDLOCATION_OT_boundary(SiteOperator, bpy.types.Operator):
                 points = [(-area.width_m / 2, -area.height_m / 2), (area.width_m / 2, -area.height_m / 2),
                           (area.width_m / 2, area.height_m / 2), (-area.width_m / 2, area.height_m / 2)]
             values = polygon_measurements(points)
-            sample, _, _ = terrain_sampler(context, sites.terrain_for_site(site))
+            sample = SiteSurface(context, site).sample
             vertices = [(east, north, sample(east, north)[2] + settings.reference_offset) for east, north in points]
             mesh = bpy.data.meshes.new("Editable site boundary")
             mesh.from_pydata(vertices, [(index, (index + 1) % len(vertices)) for index in range(len(vertices))], [])
@@ -483,9 +579,10 @@ class BLENDLOCATION_OT_measure(SiteOperator, bpy.types.Operator):
                     obj[key] = value
                 message = f"Area {values['area_m2']:,.1f} m² / {values['area_acres']:.3f} acres; perimeter {values['perimeter_m'] * factor:,.2f} {units}"
             else:
-                sample, vertices, _ = terrain_sampler(context, sites.terrain_for_site(site))
+                surface = SiteSurface(context, site)
+                sample = surface.sample
                 if self.action == "INFO":
-                    minimum, maximum = min(vertex[2] for vertex in vertices), max(vertex[2] for vertex in vertices)
+                    minimum, maximum = surface.elevation_range()
                     site["elevation_min_m"], site["elevation_max_m"] = minimum, maximum
                     message = f"Elevation {minimum * factor:.2f}–{maximum * factor:.2f} {units}"
                 elif self.action == "CURSOR":
@@ -517,26 +614,37 @@ class BLENDLOCATION_OT_contours(SiteOperator, bpy.types.Operator):
     def execute(self, context):
         try:
             site, settings = sites.active_site(context), context.scene.blendlocation
-            vertices, triangles = evaluated_triangles(context, sites.terrain_for_site(site))
-            if not vertices:
-                raise ValueError("Terrain has no vertices")
-            segments = contour_segments(vertices, triangles, settings.contour_interval)
-            if not segments:
+            surface = SiteSurface(context, site)
+            points, edges, point_indices = [], set(), {}
+            for segment in surface.contour_segments(settings.contour_interval):
+                endpoints = []
+                for point in segment:
+                    index = point_indices.get(point)
+                    if index is None:
+                        point_indices[point] = index = len(points)
+                        points.append((point[0], point[1], point[2] + settings.reference_offset))
+                    endpoints.append(index)
+                edges.add(tuple(sorted(endpoints)))
+                if len(edges) > 200_000:
+                    raise ValueError("Contour request exceeds 200,000 segments; increase interval")
+            if not edges:
                 self.report({"INFO"}, "No contour levels cross this terrain; choose a smaller interval")
                 return {"CANCELLED"}
-            points, edges = [], []
-            for start, end in segments:
-                first = len(points)
-                points.extend([(point[0], point[1], point[2] + settings.reference_offset) for point in (start, end)])
-                edges.append((first, first + 1))
             mesh = bpy.data.meshes.new("Terrain contour lines")
-            mesh.from_pydata(points, edges, [])
-            obj = bpy.data.objects.new(f"Contours · {settings.contour_interval:g} m", mesh)
-            sites.tagged_object(obj, site, "CONTOURS")
-            obj["terrain_revision"], obj["interval_m"] = site.get("terrain_revision", 1), settings.contour_interval
-            sites.role_collection(site, "REFERENCES", "Geographic references").objects.link(obj)
-            obj.show_in_front = True
-            self.report({"INFO"}, f"Created {len(segments)} editable contour segments")
+            obj = None
+            try:
+                mesh.from_pydata(points, sorted(edges), [])
+                obj = bpy.data.objects.new(f"Contours · {settings.contour_interval:g} m", mesh)
+                sites.tagged_object(obj, site, "CONTOURS")
+                obj["terrain_revision"], obj["interval_m"] = site.get("terrain_revision", 1), settings.contour_interval
+                obj.show_in_front = True
+                sites.role_collection(site, "REFERENCES", "Geographic references").objects.link(obj)
+            except BaseException:
+                if obj is not None:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                bpy.data.meshes.remove(mesh)
+                raise
+            self.report({"INFO"}, f"Created {len(edges)} editable contour segments")
             return {"FINISHED"}
         except (ValueError, RuntimeError) as exc:
             self.report({"ERROR"}, str(exc))
@@ -547,16 +655,23 @@ CLASSES = (BlendLocationSettings, BLENDLOCATION_OT_import_terrain, BLENDLOCATION
            BLENDLOCATION_OT_manage_site, BLENDLOCATION_OT_boundary, BLENDLOCATION_OT_measure, BLENDLOCATION_OT_contours)
 
 
+@bpy.app.handlers.persistent
+def _cancel_job_before_load(_):
+    if ACTIVE_JOB is not None:
+        ACTIVE_JOB.stop.set()
+        ACTIVE_JOB._cleanup()
+
+
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.blendlocation = PointerProperty(type=BlendLocationSettings)
+    bpy.app.handlers.load_pre.append(_cancel_job_before_load)
 
 
 def unregister():
-    if ACTIVE_JOB is not None:
-        ACTIVE_JOB.stop.set()
-        ACTIVE_JOB._cleanup()
+    _cancel_job_before_load(None)
+    bpy.app.handlers.load_pre.remove(_cancel_job_before_load)
     del bpy.types.Scene.blendlocation
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

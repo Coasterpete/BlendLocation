@@ -24,21 +24,21 @@ settings.cache_dir = str(output / "blender-cache")
 started = time.monotonic()
 assert bpy.ops.blendlocation.import_terrain() == {"FINISHED"}
 site = settings.active_site
-terrain = sites.terrain_for_site(site)
-assert terrain.type == "MESH" and len(terrain.data.vertices) > 1000
-assert len(terrain.data.uv_layers) >= 1
+terrains = sites.terrain_objects(site)
+assert sum(len(obj.data.vertices) for obj in terrains) > 1000
+assert all(sites.UV_NAME in obj.data.uv_layers for obj in terrains)
 asset = sites.stored_asset(site)
 assert asset.width == (size + 1) // 2 and asset.height == (size + 1) // 2
 assert asset.metadata["coverage_fraction"] > .95
-image = terrain.data.materials[0].node_tree.nodes["BlendLocation imagery"].image
+image = terrains[0].data.materials[0].node_tree.nodes["BlendLocation imagery"].image
 assert image.packed_file is not None
-identity, object_pointer = site["blendlocation_id"], terrain.as_pointer()
+identity = site["blendlocation_id"]
 bpy.ops.mesh.primitive_cube_add(size=size * .006, location=(size * .02, size * .02, site["elevation_max_m"] + size * .006))
 development = bpy.context.object
 development.name = "Independent live development"
 development["preserve_me"] = True
 assert bpy.ops.blendlocation.import_terrain(mode="IMAGERY") == {"FINISHED"}
-assert terrain.as_pointer() == object_pointer and site["blendlocation_id"] == identity
+assert sites.terrain_objects(site) == terrains and site["blendlocation_id"] == identity
 assert bpy.data.objects[development.name] == development
 assert bpy.ops.blendlocation.boundary() == {"FINISHED"}
 assert bpy.ops.blendlocation.measure(action="POINTS") == {"FINISHED"}
@@ -71,7 +71,8 @@ assert max(preview_pixels[0::4]) - min(preview_pixels[0::4]) > .15, "Rendered pr
 bpy.data.images.remove(preview)
 filepath = output / "live-site.blend"
 report = {"blender": bpy.app.version_string, "provider": asset.metadata["provider"],
-          "site_size_m": size, "vertices": len(terrain.data.vertices), "faces": len(terrain.data.polygons),
+          "site_size_m": size, "chunks": len(terrains), "vertices": sum(len(obj.data.vertices) for obj in terrains),
+          "faces": sum(len(obj.data.polygons) for obj in terrains),
           "image_size": [asset.width, asset.height], "coverage": asset.metadata["coverage_fraction"],
           "elevation_range_m": [site["elevation_min_m"], site["elevation_max_m"]],
           "imagery_update_preserved_object": True, "site_id": identity,
@@ -80,7 +81,7 @@ bpy.ops.wm.save_as_mainfile(filepath=str(filepath))
 bpy.ops.wm.open_mainfile(filepath=str(filepath))
 loaded = bpy.context.scene.blendlocation.active_site
 assert loaded["blendlocation_id"] == identity
-loaded_image = sites.terrain_for_site(loaded).data.materials[0].node_tree.nodes["BlendLocation imagery"].image
+loaded_image = sites.terrain_objects(loaded)[0].data.materials[0].node_tree.nodes["BlendLocation imagery"].image
 assert loaded_image.packed_file is not None and tuple(loaded_image.size) == (asset.width, asset.height)
 assert bpy.data.objects["Independent live development"]["preserve_me"]
 report["save_reopen_verified"] = True

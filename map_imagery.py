@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-USER_AGENT = "BlendLocation/0.4.0 (+https://github.com/Coasterpete/BlendLocation)"
+USER_AGENT = "BlendLocation/0.5.0 (+https://github.com/Coasterpete/BlendLocation)"
 OSM_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 NAIP_URL = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer"
 MAX_BYTES = 4_000_000

@@ -91,6 +91,7 @@ def main():
             run([blender, "--background", "--python-exit-code", "1", "--python", ROOT / "tests" / "blender_smoke.py"], env)
             run([blender, "--background", Path(tmp) / "site.blend", "--python-exit-code", "1", "--python",
                  ROOT / "tests" / "blender_smoke.py", "--", "--reopen"], env)
+            run([blender, "--background", "--python-exit-code", "1", "--python", ROOT / "tests" / "blender_terrain_m3.py"], env)
             m2_args = [blender, "--background", "--online-mode", "--python-exit-code", "1", "--python", ROOT / "tests" / "blender_terrain_m2.py"]
             if args.live_usgs_dem:
                 env["BLENDLOCATION_USGS_PROBE_DIR"] = str(args.live_output.resolve() / "usgs-live" if args.live_output else ROOT / "dist" / "usgs-live")

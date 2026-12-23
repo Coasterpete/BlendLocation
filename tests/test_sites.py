@@ -1,4 +1,5 @@
 """Offline regression tests for integrated imagery and geographic site tools."""
+from array import array
 import importlib
 import json
 from pathlib import Path
@@ -361,6 +362,25 @@ class SiteToolsTests(unittest.TestCase):
         self.assertIn(((5, 0, 5), (0, 5, 5)), segments)
         with self.assertRaisesRegex(ValueError, "200 elevation"):
             site_tools.contour_segments([(0, 0, 0), (10, 0, 1000), (0, 10, 1000)], [(0, 1, 2)], 1)
+
+
+class BufferedContourTests(unittest.TestCase):
+    def test_fractional_levels_weld_across_triangles_with_different_ranges(self):
+        coords = array("f", [0, 0, -.45, 1, 0, .65, 0, 1, -.85, 0, -1, .35])
+        a = set(point for segment in site_tools.buffered_contour_segments(coords, array("i", [0, 1, 2]), .1)
+                for point in segment if point[1] == 0)
+        b = set(point for segment in site_tools.buffered_contour_segments(coords, array("i", [1, 0, 3]), .1)
+                for point in segment if point[1] == 0)
+        self.assertEqual(a, b)
+        self.assertEqual(len(a), 11)
+
+    def test_horizontal_low_edge_and_upper_contact(self):
+        coords = array("f", [0, 0, 0, 1, 0, 0, 0, 1, 1, 0, -1, -1])
+        above = array("i", [0, 1, 2])
+        below = array("i", [1, 0, 3])
+        self.assertEqual(list(site_tools.buffered_contour_segments(coords, above, 1)),
+                         [((0, 0, 0), (1, 0, 0))])
+        self.assertEqual(list(site_tools.buffered_contour_segments(coords, below, 1)), [])
 
 
 if __name__ == "__main__":
