@@ -1,6 +1,6 @@
 """Native 3D View map overlay and temporary sidebar selection controls."""
-import queue
-import threading
+from pathlib import Path
+from collections import OrderedDict, deque
 import time
 
 import blf
@@ -10,11 +10,13 @@ from bpy.props import EnumProperty, FloatProperty, IntProperty, PointerProperty,
 from gpu_extras.batch import batch_for_shader
 
 from .geo import Area
-from .map_imagery import ImageryUnavailable, PROVIDERS
+from .geocoding import LocationSearch, PhotonGeocoder
 from .map_math import MapView, area_from_drag, area_rect, choose_zoom, moved_area, resized_area
+from .preview import PreviewLoader, view_key
 
 
 ACTIVE_PICKER = None
+TIMER_INTERVAL = .08
 
 
 class BlendLocationPickerState(bpy.types.PropertyGroup):
@@ -25,13 +27,26 @@ class BlendLocationPickerState(bpy.types.PropertyGroup):
     imagery: EnumProperty(name="Preview", items=[("MAP", "Map · OSM", "OpenStreetMap street map"),
                                                 ("AERIAL", "Aerial · USGS", "USGS NAIP Plus natural color")], default="MAP")
     status: StringProperty(name="Map status", default="Loading map…")
+    search_query: StringProperty(name="Search", description="Place name, street address, or latitude, longitude; click Search to submit", maxlen=256)
+    search_status: StringProperty(name="Search status")
     command: StringProperty(options={"HIDDEN"})
+    preview_width: IntProperty(name="Preview width", default=640, min=256, max=960, description="Preferred map width in pixels; remembered for this Blender session")
+    preview_height: IntProperty(name="Preview height", default=384, min=192, max=640, description="Preferred map height in pixels; limited to the available viewport")
 
 
-def _rect(view, region):
-    width = min(768, max(256, region.width - 48))
-    height = min(512, max(192, region.height - 140))
-    return (region.width - width) / 2, (region.height - height) / 2, width, height
+def _rect(state, region, area=None):
+    left, right = 0, region.width
+    for other in getattr(area, "regions", ()):
+        if other.width > 1 and other.type in {"UI", "TOOLS"}:
+            edge = other.x - region.x
+            if edge > 0:
+                right = min(right, edge)
+            else:
+                left = max(left, edge + other.width)
+    available = max(1, right - left)
+    width = min(getattr(state, "preview_width", 640), max(1, available - 48))
+    height = min(getattr(state, "preview_height", 384), max(1, region.height - 140))
+    return left + (available - width) / 2, (region.height - height) / 2, width, height
 
 
 def _box(x0, y0, x1, y1, color, filled=False):
@@ -48,6 +63,13 @@ def _text(x, y, value, size=14, color=(1, 1, 1, 1)):
     blf.size(0, size)
     blf.color(0, *color)
     blf.draw(0, value)
+
+
+def _fit_text(x, y, value, width, size=13):
+    blf.size(0, size)
+    while value and blf.dimensions(0, value)[0] > width:
+        value = value[:-2].rstrip("…") + "…" if len(value) > 2 else ""
+    _text(x, y, value, size)
 
 
 class BLENDLOCATION_OT_add_location(bpy.types.Operator):
@@ -78,22 +100,32 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
         except ValueError as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        self.initial_imagery = {key: getattr(settings, key) for key in (
+            "imagery_provider", "imagery_quality", "acquisition_mode", "acquisition_year", "acquisition_date",
+            "acquisition_from", "acquisition_to", "max_megapixels", "max_requests", "pack_imagery",
+            "refresh_imagery", "local_image", "local_crs", "cache_dir", "imagery_target")}
         state = context.window_manager.blendlocation_picker
         state.latitude, state.longitude = area.latitude, area.longitude
         state.width_m, state.height_m = area.width_m, area.height_m
         state.imagery, state.status, state.command = "MAP", "Loading map…", ""
-        _, _, width, height = _rect(None, region)
+        state.search_query = ""
+        cache = Path(bpy.path.abspath(settings.cache_dir)) if settings.cache_dir.strip() else None
+        self.search = LocationSearch(PhotonGeocoder(cache / "geocoding" / "photon" if cache else None))
+        state.search_status = self.search.status
+        _, _, width, height = _rect(state, region, context.area)
         self.view = MapView(area.latitude, area.longitude, choose_zoom(area, int(width), int(height)), int(width), int(height))
         self.region = region
         self.area = context.area
         self.scene = context.scene
         self.wm = context.window_manager
-        self.results = queue.Queue()
-        self.worker = None
-        self.stop_worker = None
-        self.generation = 0
-        self.last_view = None
-        self.last_change = 0.0
+        self.preview = PreviewLoader()
+        self.texture_cache = OrderedDict()
+        self.preview_timings = deque(maxlen=80)
+        self.pending_textures = {}
+        self.display_view = None
+        self.display_provider = "MAP"
+        self.loading = True
+        self.upload_error = None
         self.textures = {}
         self.images = []
         self.drag = None
@@ -102,7 +134,7 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
         self.drag_view = None
         self._closed = False
         self._handler = bpy.types.SpaceView3D.draw_handler_add(self._draw, (), "WINDOW", "POST_PIXEL")
-        self._timer = self.wm.event_timer_add(.12, window=context.window)
+        self._timer = self.wm.event_timer_add(TIMER_INTERVAL, window=context.window)
         ACTIVE_PICKER = self
         context.window_manager.modal_handler_add(self)
         self.area.tag_redraw()
@@ -119,70 +151,138 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
 
     def _view_key(self):
         state = self.wm.blendlocation_picker
-        return (state.imagery, round(self.view.latitude, 7), round(self.view.longitude, 7),
-                self.view.zoom, self.view.width, self.view.height)
+        return view_key(self.view, state.imagery)
 
-    def _fetch(self, generation, view, provider_id, stop):
-        provider = PROVIDERS[provider_id]()
+    def _select_search_result(self, index, generation):
+        state = self.wm.blendlocation_picker
         try:
-            for key, path in provider.fetch(view):
-                if stop.is_set():
-                    return
-                self.results.put((generation, "image", (key, str(path))))
-            self.results.put((generation, "done", None))
-        except (RuntimeError, OSError, ValueError) as exc:
-            self.results.put((generation, "error", str(exc)))
+            # Validate the full footprint before changing coordinates or view.
+            selected = self.search.selection(index, generation, self._area())
+        except ValueError as exc:
+            state.search_status = self.search.status = str(exc)
+            self.area.tag_redraw()
+            return False
+        self._set_area(selected)
+        self.view.latitude, self.view.longitude = state.latitude, state.longitude
+        self.view.zoom = choose_zoom(selected, self.view.width, self.view.height)
+        self.drag = None
+        state.search_status = self.search.status
+        self.area.tag_redraw()
+        return True
+
+    def _texture(self, provider, payload):
+        key, path, file_version = payload
+        identity = (provider, key, path, file_version)
+        if identity in self.texture_cache:
+            self.texture_cache.move_to_end(identity)
+            self.preview_timings.append({"texture_hit": True, "load_s": 0, "texture_s": 0})
+            return self.texture_cache[identity][1]
+        start = time.perf_counter()
+        image = None
+        try:
+            image = bpy.data.images.load(path, check_existing=False)
+            if not all(image.size):
+                raise ValueError("Image contains no decodable pixels")
+        except (RuntimeError, OSError, ValueError):
+            if image is not None:
+                bpy.data.images.remove(image)
+            self.preview.invalidate_image(provider, path, file_version)
+            raise
+        loaded = time.perf_counter()
+        try:
+            texture = gpu.texture.from_image(image)
+        except Exception:
+            bpy.data.images.remove(image)
+            raise
+        self.preview_timings.append({"texture_hit": False, "load_s": loaded - start,
+                                     "texture_s": time.perf_counter() - loaded})
+        self.images.append(image)
+        self.texture_cache[identity] = (image, texture)
+        return texture
+
+    def _prune_textures(self):
+        pinned = {id(texture) for texture in (*self.textures.values(), *self.pending_textures.values())}
+        pixels = sum(image.size[0] * image.size[1] for image, _ in self.texture_cache.values())
+        for identity, (image, texture) in list(self.texture_cache.items()):
+            if len(self.texture_cache) <= 48 and pixels <= 8_000_000:
+                break
+            if id(texture) not in pinned:
+                del self.texture_cache[identity]
+                pixels -= image.size[0] * image.size[1]
+                self.images.remove(image)
+                bpy.data.images.remove(image)
+
+    def _visible_view(self):
+        if self.display_view is None or self.pending_textures:
+            return self.view
+        west, south, east, north = self.view.bounds()
+        dw, ds, de, dn = self.display_view.bounds()
+        if west < de and east > dw and south < dn and north > ds:
+            return self.view  # reproject the retained preview during pan/zoom
+        # A distant search retains the previous view until replacement arrives.
+        # Selection input uses this same view, so the old image is never treated
+        # as imagery of the newly requested coordinates.
+        old = self.display_view
+        return MapView(old.latitude, old.longitude, old.zoom, self.view.width, self.view.height)
 
     def _tick(self):
         state = self.wm.blendlocation_picker
+        self.search.poll()
+        dirty = state.search_status != self.search.status
+        state.search_status = self.search.status
         if state.command:
+            dirty = True
             command, state.command = state.command, ""
             if command == "CENTER":
                 self.view.latitude, self.view.longitude = state.latitude, state.longitude
+            elif command == "RETRY":
+                self.preview.request(self.view, state.imagery, force=True)
+                self.pending_textures.clear()
+                self.upload_error = None
+                self.loading = True
+                state.status = "Loading preview…"
             elif command in {"CONFIRM", "IMPORT", "CANCEL"}:
                 return command
-        _, _, width, height = _rect(None, self.region)
+        _, _, width, height = _rect(state, self.region, self.area)
         self.view.width, self.view.height = int(width), int(height)
-        key = self._view_key()
-        if key != self.last_view:
-            self.last_view = key
-            self.last_change = time.monotonic()
-            if self.stop_worker:
-                self.stop_worker.set()
+        if self.preview.request(self.view, state.imagery):
+            dirty = True
+            self.pending_textures.clear()
+            self.upload_error = None
+            self.loading = True
             state.status = "Loading preview…"
-            self.textures.clear()
-            for image in self.images:
-                if image.name in bpy.data.images:
-                    bpy.data.images.remove(image)
-            self.images.clear()
-        if time.monotonic() - self.last_change > .25 and (self.worker is None or not self.worker.is_alive()):
-            if getattr(self, "generation_key", None) != key:
-                self.generation += 1
-                self.generation_key = key
-                self.stop_worker = threading.Event()
-                view = MapView(self.view.latitude, self.view.longitude, self.view.zoom, self.view.width, self.view.height)
-                self.worker = threading.Thread(target=self._fetch, args=(self.generation, view, state.imagery, self.stop_worker), daemon=True)
-                self.worker.start()
-        while True:
-            try:
-                generation, kind, payload = self.results.get_nowait()
-            except queue.Empty:
+        started = time.perf_counter()
+        # A single Blender decode/upload is indivisible; bound each timer batch.
+        for _ in range(21):
+            events = self.preview.poll(limit=1)
+            if not events:
                 break
-            if generation != self.generation or self.generation_key != key:
-                continue
+            kind, payload = events[0]
+            dirty = True
             if kind == "image":
                 try:
-                    image = bpy.data.images.load(payload[1], check_existing=False)
-                    self.images.append(image)
-                    self.textures[payload[0]] = gpu.texture.from_image(image)
-                    state.status = f"Loading preview… {len(self.textures)} image(s)"
+                    self.pending_textures[payload[0]] = self._texture(state.imagery, payload)
+                    state.status = f"Loading preview… {len(self.pending_textures)} image(s)"
                 except (RuntimeError, OSError, ValueError) as exc:
-                    state.status = f"Preview image failed: {exc}"
+                    self.upload_error = f"Preview image failed: {exc}; Retry Preview"
             elif kind == "done":
-                state.status = "Map ready" if state.imagery == "MAP" else "Aerial preview ready · dates vary"
+                self.loading = False
+                if self.pending_textures and not self.upload_error:
+                    self.textures = self.pending_textures.copy()
+                    self.display_view = MapView(self.view.latitude, self.view.longitude, self.view.zoom, self.view.width, self.view.height)
+                    self.display_provider = state.imagery
+                state.status = self.upload_error or (("Map ready" if state.imagery == "MAP" else "Aerial ready · dates vary")
+                                                     if self.pending_textures else "No preview images; Retry Preview")
+                if not self.upload_error:
+                    self.pending_textures.clear()
             elif kind == "error":
-                state.status = payload
-        self.area.tag_redraw()
+                self.loading = False
+                state.status = f"{payload[0]} · Retry Preview or switch provider"
+            if time.perf_counter() - started >= .008:
+                break
+        self._prune_textures()
+        if dirty:
+            self.area.tag_redraw()
         return None
 
     def _finish(self, context, command):
@@ -202,12 +302,18 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
             settings.latitude, settings.longitude = selected.latitude, selected.longitude
             scale = 1000 if settings.unit == "KM" else 1
             settings.width, settings.height = selected.width_m / scale, selected.height_m / scale
-        if self.stop_worker:
-            self.stop_worker.set()
+            settings.imagery_target = "LOCATION"
+        elif hasattr(self, "initial_imagery"):
+            for key, value in self.initial_imagery.items():
+                setattr(self.scene.blendlocation, key, value)
+        self.preview.close()
+        self.search.close()
         self._closed = True
         self.wm.event_timer_remove(self._timer)
         bpy.types.SpaceView3D.draw_handler_remove(self._handler, "WINDOW")
         self.textures.clear()
+        self.pending_textures.clear()
+        self.texture_cache.clear()
         for image in self.images:
             if image.name in bpy.data.images:
                 bpy.data.images.remove(image)
@@ -228,7 +334,7 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
             return self._finish(context, command) if command else {"PASS_THROUGH"}
         if event.type == "ESC" and event.value == "PRESS":
             return self._finish(context, "CANCEL")
-        ox, oy, width, height = _rect(None, self.region)
+        ox, oy, width, height = _rect(self.wm.blendlocation_picker, self.region, self.area)
         x, y = event.mouse_x - self.region.x - ox, event.mouse_y - self.region.y - oy
         inside = 0 <= x <= width and 0 <= y <= height
         if event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"} and inside:
@@ -236,7 +342,8 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
             self.area.tag_redraw()
             return {"RUNNING_MODAL"}
         if event.type in {"MIDDLEMOUSE", "RIGHTMOUSE", "LEFTMOUSE"} and event.value == "PRESS" and inside:
-            rect = area_rect(self.view, self._area())
+            visible = self._visible_view()
+            rect = area_rect(visible, self._area())
             near = lambda a, b: abs(x - a) <= 12 and abs(y - b) <= 12
             if event.type != "LEFTMOUSE":
                 self.drag = "PAN"
@@ -255,6 +362,7 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
             self.drag_start = (x, y)
             self.drag_area = self._area()
             self.drag_view = (self.view.latitude, self.view.longitude)
+            self.drag_map = MapView(visible.latitude, visible.longitude, visible.zoom, visible.width, visible.height)
             return {"RUNNING_MODAL"}
         if self.drag and event.type == "MOUSEMOVE":
             dx, dy = x - self.drag_start[0], y - self.drag_start[1]
@@ -263,14 +371,14 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
                     self.view.latitude, self.view.longitude = self.drag_view
                     self.view.pan(dx, dy)
                 elif self.drag == "MOVE":
-                    self._set_area(moved_area(self.view, self.drag_area, dx, dy))
+                    self._set_area(moved_area(self.drag_map, self.drag_area, dx, dy))
                 else:
                     x = max(0, min(width, x))
                     y = max(0, min(height, y))
                     if self.drag == "DRAW":
-                        self._set_area(area_from_drag(self.view, *self.drag_start, x, y))
+                        self._set_area(area_from_drag(self.drag_map, *self.drag_start, x, y))
                     else:
-                        self._set_area(resized_area(self.view, self.drag_area, self.drag.rsplit("_", 1)[1], x, y))
+                        self._set_area(resized_area(self.drag_map, self.drag_area, self.drag.rsplit("_", 1)[1], x, y))
             except ValueError:
                 pass
             self.area.tag_redraw()
@@ -278,48 +386,42 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
         if self.drag and event.type in {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE"} and event.value == "RELEASE":
             self.drag = None
             return {"RUNNING_MODAL"}
-        if event.type in {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE"} and event.value == "PRESS":
-            ui_regions = [r for r in self.area.regions if r.type == "UI"]
-            over_ui = any(r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height for r in ui_regions)
-            over_window = (self.region.x <= event.mouse_x < self.region.x + self.region.width and
-                           self.region.y <= event.mouse_y < self.region.y + self.region.height)
-            if over_window and not over_ui:
-                return {"RUNNING_MODAL"}
         return {"PASS_THROUGH"}
 
     def _draw(self):
-        if ACTIVE_PICKER is not self:
+        if ACTIVE_PICKER is not self or bpy.context.area != self.area or bpy.context.region != self.region:
             return
         state = self.wm.blendlocation_picker
-        ox, oy, width, height = _rect(None, self.region)
+        ox, oy, width, height = _rect(state, self.region, self.area)
+        visible = self._visible_view()
         gpu.state.blend_set("ALPHA")
         _box(ox - 8, oy - 52, ox + width + 8, oy + height + 40, (.045, .055, .07, .94), True)
         _box(ox, oy, ox + width, oy + height, (.12, .16, .18, 1), True)
         gpu.state.scissor_test_set(True)
         gpu.state.scissor_set(int(ox), int(oy), int(width), int(height))
         shader = gpu.shader.from_builtin("IMAGE")
-        if state.imagery == "MAP":
-            for (z, tx, ty), texture in self.textures.items():
-                if z != self.view.zoom:
-                    continue
-                px, py = self.view.tile_origin(tx, ty)
-                x0, y0 = ox + px, oy + py
-                batch = batch_for_shader(shader, "TRI_FAN", {"pos": [(x0, y0), (x0 + 256, y0), (x0 + 256, y0 + 256), (x0, y0 + 256)],
+        layers = [(self.display_provider, self.display_view, self.textures),
+                  (state.imagery, self.view, self.pending_textures)]
+        for provider, layer_view, textures in layers:
+            for key, texture in textures.items():
+                if provider == "MAP":
+                    z, tx, ty = key
+                    scale = 2 ** (visible.zoom - z)
+                    left, bottom = visible.tile_origin(tx * scale, (ty + 1) * scale - 1)
+                    right, top = left + 256 * scale, bottom + 256 * scale
+                else:
+                    west, south, east, north = layer_view.bounds()
+                    left, bottom = visible.geo_to_screen(south, west)
+                    right, top = visible.geo_to_screen(north, east)
+                batch = batch_for_shader(shader, "TRI_FAN", {"pos": [(ox + left, oy + bottom), (ox + right, oy + bottom), (ox + right, oy + top), (ox + left, oy + top)],
                     "texCoord": [(0, 0), (1, 0), (1, 1), (0, 1)]})
                 shader.bind()
                 shader.uniform_sampler("image", texture)
                 batch.draw(shader)
-        elif self.textures:
-            texture = next(iter(self.textures.values()))
-            batch = batch_for_shader(shader, "TRI_FAN", {"pos": [(ox, oy), (ox + width, oy), (ox + width, oy + height), (ox, oy + height)],
-                "texCoord": [(0, 0), (1, 0), (1, 1), (0, 1)]})
-            shader.bind()
-            shader.uniform_sampler("image", texture)
-            batch.draw(shader)
         gpu.state.scissor_test_set(False)
         gpu.state.blend_set("ALPHA")
         gpu.state.depth_test_set("NONE")
-        original_rect = area_rect(self.view, self._area())
+        original_rect = area_rect(visible, self._area())
         left, bottom, right, top = original_rect
         left, right = max(0, left), min(width, right)
         bottom, top = max(0, bottom), min(height, top)
@@ -335,13 +437,19 @@ class BLENDLOCATION_OT_add_location(bpy.types.Operator):
                     if 0 <= x <= width and 0 <= y <= height:
                         _box(ox + x - 5, oy + y - 5, ox + x + 5, oy + y + 5, (1, .8, .14, 1), True)
         _box(ox, oy, ox + width, oy + height, (.7, .76, .8, 1))
-        _text(ox + 8, oy + height + 15, "Add Location  |  drag to draw · drag rectangle to move · corners to resize · middle drag to pan · wheel to zoom", 13)
+        _fit_text(ox + 8, oy + height + 23, "Add Location · drag selection / corners · Shift-drag to draw", width - 16)
+        _fit_text(ox + 8, oy + height + 7, "Middle/right drag: pan · wheel: zoom · controls in sidebar", width - 16, 12)
         area = self._area()
-        _text(ox + 8, oy - 19, f"{area.latitude:.6f}°, {area.longitude:.6f}°   |   {area.width_m:,.0f} × {area.height_m:,.0f} m   |   zoom {self.view.zoom}", 13)
-        _text(ox + 8, oy - 39, PROVIDERS[state.imagery].attribution, 12)
+        _fit_text(ox + 8, oy - 17, f"{area.latitude:.6f}°, {area.longitude:.6f}° · {area.width_m:,.0f} × {area.height_m:,.0f} m", width - 16)
+        sources = {provider for provider, _, textures in layers if textures} or {state.imagery}
+        for index, provider in enumerate(sorted(sources)):
+            attribution = "© OpenStreetMap contributors" if provider == "MAP" else "USGS · USDA · The National Map"
+            _text(ox + 8, oy - 33 - index * 14, attribution, 11)
+        if self.textures and view_key(self.display_view, self.display_provider) != self._view_key():
+            _fit_text(ox + 8, oy + height - 18, "Previous / partial preview · updating" if self.loading else "Previous / partial preview · Retry Preview", width - 16, 12)
         if state.status != "Map ready":
             _box(ox + 8, oy + 8, ox + min(width - 8, 550), oy + 35, (.03, .04, .05, .78), True)
-            _text(ox + 16, oy + 16, state.status[:90], 13)
+            _fit_text(ox + 16, oy + 16, state.status, width - 32)
         gpu.state.blend_set("NONE")
 
 
@@ -349,8 +457,9 @@ class BLENDLOCATION_OT_picker_action(bpy.types.Operator):
     bl_idname = "blendlocation.picker_action"
     bl_label = "Picker action"
     action: EnumProperty(items=[("CENTER", "Center map on coordinates", ""),
+                                ("RETRY", "Retry preview", ""),
                                 ("CONFIRM", "Confirm selection", ""),
-                                ("IMPORT", "Confirm and import terrain", ""),
+                                ("IMPORT", "Confirm and create geographic site", ""),
                                 ("CANCEL", "Cancel", "")])
 
     def execute(self, context):
@@ -360,7 +469,44 @@ class BLENDLOCATION_OT_picker_action(bpy.types.Operator):
         return {"FINISHED"}
 
 
-CLASSES = (BlendLocationPickerState, BLENDLOCATION_OT_add_location, BLENDLOCATION_OT_picker_action)
+class BLENDLOCATION_OT_picker_search(bpy.types.Operator):
+    bl_idname = "blendlocation.picker_search"
+    bl_label = "Search"
+    bl_description = "Search Photon for a place or address; coordinates resolve locally. Only submitted searches are sent"
+
+    def execute(self, context):
+        if ACTIVE_PICKER is None:
+            return {"CANCELLED"}
+        state = context.window_manager.blendlocation_picker
+        ACTIVE_PICKER.search.submit(state.search_query, online=bpy.app.online_access)
+        state.search_status = ACTIVE_PICKER.search.status
+        ACTIVE_PICKER.area.tag_redraw()
+        return {"FINISHED"}
+
+
+class BLENDLOCATION_OT_picker_result(bpy.types.Operator):
+    bl_idname = "blendlocation.picker_result"
+    bl_label = "Select search result"
+    bl_description = "Move the map and selection here, preserving width and height"
+    index: IntProperty(options={"HIDDEN"}, min=0)
+    generation: IntProperty(options={"HIDDEN"})
+
+    @classmethod
+    def description(cls, context, properties):
+        search = ACTIVE_PICKER.search if ACTIVE_PICKER else None
+        if search and properties.generation == search.generation and 0 <= properties.index < len(search.places):
+            place = search.places[properties.index]
+            return f"{place.label}\n{place.latitude:.6f}, {place.longitude:.6f}\nMove selection here; keep its dimensions"
+        return cls.bl_description
+
+    def execute(self, context):
+        if ACTIVE_PICKER is None:
+            return {"CANCELLED"}
+        return {"FINISHED"} if ACTIVE_PICKER._select_search_result(self.index, self.generation) else {"CANCELLED"}
+
+
+CLASSES = (BlendLocationPickerState, BLENDLOCATION_OT_add_location, BLENDLOCATION_OT_picker_action,
+           BLENDLOCATION_OT_picker_search, BLENDLOCATION_OT_picker_result)
 
 
 def register():

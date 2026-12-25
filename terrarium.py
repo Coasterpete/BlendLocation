@@ -5,7 +5,7 @@ import zlib
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def decode_png(data):
+def decode_png(data, max_dimension=4096, max_pixels=16_777_216):
     if not data.startswith(PNG_SIGNATURE):
         raise ValueError("Invalid PNG signature")
     pos, compressed, width, height, channels = 8, bytearray(), None, None, None
@@ -24,7 +24,8 @@ def decode_png(data):
             if length != 13:
                 raise ValueError("Invalid PNG header")
             width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
-            if not (0 < width <= 4096 and 0 < height <= 4096 and depth == 8 and color in (2, 6)
+            if not (0 < width <= max_dimension and 0 < height <= max_dimension and width * height <= max_pixels
+                    and depth == 8 and color in (2, 6)
                     and compression == filtering == interlace == 0):
                 raise ValueError("Unsupported PNG format")
             channels = 3 if color == 2 else 4
@@ -38,7 +39,11 @@ def decode_png(data):
         raise ValueError("Incomplete PNG")
     stride = width * channels
     try:
-        raw = zlib.decompress(compressed)
+        expected = height * (stride + 1)
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(compressed, expected + 1)
+        if not decoder.eof or decoder.unused_data or len(raw) != expected:
+            raise ValueError("Unexpected PNG decompression size")
     except zlib.error as exc:
         raise ValueError("Invalid compressed PNG data") from exc
     if len(raw) != height * (stride + 1):
